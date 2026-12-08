@@ -81,6 +81,7 @@ Each run writes its results to `runs/<dataset>/<time of run>/`:
 - cleaning_log.csv: every change, the rows it touched, and the reason.
 - gap_report.md: every problem found, how serious it is, and what was done.
 - client_questions.md: what the data cannot settle.
+- findings.json: every finding in machine-readable form (id, check, file, rows or filter, severity, action). The evaluation reads this file.
 - eval.json: scores against the answer key, when one exists.
 
 ## Evaluation
@@ -115,6 +116,8 @@ The MCP server holds the tools and knows nothing about the process. The skill ho
 | Reused by | Any MCP client: Claude Code, Claude Desktop, Cursor | Any agent run on a new client dataset |
 
 ### Overview
+
+The architecture has three agents and four tool groups. The profiler runs the inventory and the checks, the mapper writes the mapping and the cleaning plan, and the critic tests the plan. All three follow the skill and call the MCP server, whose tools fall into four groups: fact, retail check, action and memory.
 
 The critic sends a failed plan back to the mapper, up to three times. Only the action tools write files, and the raw data stays read-only.
 
@@ -245,9 +248,13 @@ Steps 1 to 6 give a complete project that can be shown on its own. Steps 7 and 8
 9. Reuse run on M5 with no code changes, and record the results.
 10. README: the problem, a demo run, the results table, what was checked by hand, and how to run it.
 
+Each step is tracked as GitHub issues, grouped by milestone.
+
 ## Build workflow
 
 Codex writes the code, Claude reviews it, and the project owner makes the final merge. GitHub issues and pull requests connect the three. Tests and a written review checklist decide whether a change passes, not the agents' own opinion.
+
+The build loop runs from issue to merge. The owner adds codex-ready to an issue, Codex writes the change and the pipeline opens a PR, CI runs the tests, and Claude reviews the PR and approves it or requests changes. When Claude approves and CI passes, the owner merges.
 
 When Claude requests changes, the PR goes back to Codex. After three rounds of requested changes, the loop stops and the owner steps in.
 
