@@ -81,6 +81,7 @@ Each run writes its results to `runs/<dataset>/<time of run>/`:
 - cleaning_log.csv: every change, the rows it touched, and the reason.
 - gap_report.md: every problem found, how serious it is, and what was done.
 - client_questions.md: what the data cannot settle.
+- findings.json: every finding in machine-readable form (id, check, file, rows or filter, severity, action). The evaluation reads this file.
 - eval.json: scores against the answer key, when one exists.
 
 ## Evaluation
