@@ -1,0 +1,49 @@
+# First half of the review. Runs the pull request's own code with a read-only token, no secrets and
+# no environment, and uploads the review input. claude-review.yml picks it up from main.
+# See docs/automation.md.
+name: Review prepare
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+# A newer push replaces the run for the older commit.
+concurrency:
+  group: review-prepare-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Write the review input
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bash .github/scripts/prepare-review-input.sh
+
+      - name: Upload the review input
+        uses: actions/upload-artifact@v7
+        with:
+          name: review-input
+          path: review-input/
+          # Changed files under .github/ and other dot folders must be included.
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7

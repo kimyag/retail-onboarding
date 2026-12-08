@@ -1,98 +1,120 @@
-# Steps 3 to 5 of the loop: Claude reviews every new commit of a pull request, the workflow posts
-# the review, and Codex is asked to fix it in rounds 1 and 2. See docs/automation.md.
+# Second half of the review. Runs from main when review-prepare.yml completes, checks out main only,
+# and treats the uploaded review input as untrusted data. It never checks out or runs pull request code.
+# See docs/automation.md.
 name: Claude review
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: [Review prepare]
+    types: [completed]
 
-# One review per pull request at a time. A new push waits for the running review and never cancels it.
+# One review per pull request at a time, never cancelled while it runs.
 concurrency:
-  group: claude-review-${{ github.event.pull_request.number }}
+  group: claude-review-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: false
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   review:
-    # Skip drafts, pull requests from forks (they get no secrets) and pull requests where the loop has stopped.
+    # Only finished runs for pull requests from this repository.
     if: >-
-      github.event.pull_request.draft == false &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      !contains(github.event.pull_request.labels.*.name, 'needs-human')
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
+    environment: agents
+    # Read-only: this job runs Claude.
     permissions:
       contents: read
-      pull-requests: write
-      issues: write
+      pull-requests: read
+      issues: read
+      actions: read
     outputs:
-      verdict: ${{ steps.post.outputs.verdict }}
-      ask_codex: ${{ steps.post.outputs.ask_codex }}
+      skip: ${{ steps.context.outputs.skip }}
+      pr_number: ${{ steps.context.outputs.pr_number }}
+      head_sha: ${{ steps.context.outputs.head_sha }}
+      round: ${{ steps.context.outputs.round }}
     steps:
-      - name: Check out the pull request head
+      - name: Check out main
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          # Claude runs the pull request's tests, so no token is left in .git/config.
           persist-credentials: false
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.2
+      - name: Download the review input
+        uses: actions/download-artifact@v8
+        with:
+          name: review-input
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/review-input
 
-      - name: Gather the review context into _review/
+      - name: Check the input and gather the review context
         id: context
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_DIR: ${{ runner.temp }}/review-input
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: bash .github/scripts/gather-review-context.sh
 
       - name: Claude review
-        if: steps.context.outputs.skip != 'true'
+        if: steps.context.outputs.skip == 'false'
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
           # TODO: add the Codex bot login here, for example "name[bot]". It shows as the author of
-          # Codex's first pull request. Until it is listed, the action refuses to review pull requests
-          # opened by that bot.
+          # Codex's first pull request. Until it is listed, the action refuses to review runs that bot started.
           allowed_bots: ""
           prompt: |
-            Review pull request #${{ github.event.pull_request.number }} by following .github/prompts/claude-review.md step by step.
+            Review pull request #${{ steps.context.outputs.pr_number }} by following .github/prompts/claude-review.md step by step.
             All inputs are in _review/. Write _review/review.md and _review/verdict.txt, and change no other file.
           claude_args: >-
-            --allowedTools "Read,Glob,Grep,Write,Bash(uv run pytest:*),Bash(uv run ruff:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
+            --allowedTools "Read,Glob,Grep,Write" --disallowedTools "Bash,WebFetch,WebSearch"
+
+      - name: Upload the review
+        if: steps.context.outputs.skip == 'false'
+        uses: actions/upload-artifact@v7
+        with:
+          name: review-output
+          path: |
+            _review/review.md
+            _review/verdict.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  post:
+    needs: review
+    if: needs.review.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: agents
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download the review
+        uses: actions/download-artifact@v8
+        with:
+          name: review-output
+          path: _review
 
       - name: Post the review
-        id: post
-        if: steps.context.outputs.skip != 'true'
         env:
           # GITHUB_TOKEN, so the reviewer is github-actions[bot].
           GH_TOKEN: ${{ github.token }}
+          # Only for the comment that asks Codex to fix: it must come from the owner's account.
+          AGENT_PAT: ${{ secrets.AGENT_PAT }}
           REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          ROUND: ${{ steps.context.outputs.round }}
+          PR_NUMBER: ${{ needs.review.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.review.outputs.head_sha }}
+          ROUND: ${{ needs.review.outputs.round }}
         run: bash .github/scripts/post-review.sh
-
-  ask-codex-to-fix:
-    needs: review
-    if: needs.review.outputs.ask_codex == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Ask Codex to fix the blocking items
-        env:
-          # AGENT_PAT posts the comment from the owner's account: Codex may ignore mentions from bots.
-          GH_TOKEN: ${{ secrets.AGENT_PAT }}
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          gh pr comment "$PR_NUMBER" --repo "$REPO" \
-            --body "@codex fix every item under Blocking in the latest review. Follow AGENTS.md."

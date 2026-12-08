@@ -19,6 +19,7 @@ Code style is whatever ruff accepts with the settings in pyproject.toml. Run ruf
 
 - Do only the issue.
 - Add tests.
+- When you change dependencies, run uv lock and commit uv.lock.
 - Never edit .github/ or docs/retail-data-onboarding.md unless the issue says so.
 - When asked to fix a review, fix every item under Blocking in the latest review and change nothing else.
 - Never mention any employer, company or job application anywhere.

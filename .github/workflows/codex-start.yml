@@ -13,6 +13,8 @@ jobs:
   ask-codex:
     if: github.event.label.name == 'codex-ready' && github.event.issue.state == 'open'
     runs-on: ubuntu-latest
+    # AGENT_PAT lives in the agents environment, which only releases it to jobs running on main.
+    environment: agents
     steps:
       - name: Ask Codex to implement the issue
         env:

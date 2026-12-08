@@ -216,11 +216,13 @@ retail-onboarding/
     prompts/
       claude-review.md       # review procedure for Claude
     scripts/
-      gather-review-context.sh  # writes the review inputs to _review/
-      post-review.sh         # posts the review, adds needs-human after round 3
+      prepare-review-input.sh   # diff, changed files and check results of a PR
+      gather-review-context.sh  # checks that input, writes the review context to _review/
+      post-review.sh         # posts the review, asks Codex to fix or adds needs-human
     workflows/
       codex-start.yml        # codex-ready label: asks Codex to implement the issue
-      claude-review.yml      # each PR commit: Claude reviews, Codex fixes in rounds 1 and 2
+      review-prepare.yml     # each PR commit: checks on the PR's code, no secrets
+      claude-review.yml      # from main: Claude reviews, Codex fixes in rounds 1 and 2
       ci.yml                 # ruff and pytest
   data/
     raw/favorita_sample/  raw/m5_sample/
@@ -268,7 +270,10 @@ When Claude requests changes, the PR goes back to Codex. After three rounds of r
 3. Codex starts: codex-start.yml comments on the issue from the owner's account: "@codex implement this issue. Follow AGENTS.md. Open a pull request that closes #n."
 4. Codex implements: Codex works in its cloud environment, through its GitHub integration, and opens a PR that closes the issue.
 5. CI runs: ci.yml runs ruff and pytest on every PR and on every push to main.
-6. Claude reviews: claude-review.yml runs the Claude Code GitHub Action (anthropics/claude-code-action) on each new commit of a PR that is not a draft. A script first writes the PR body, the full diff, the linked issue, the round number and the earlier reviews to _review/. Claude follows the review procedure, runs ruff and pytest, and writes a review and a verdict. The workflow posts the review as the GitHub Actions bot: approve, or request changes.
+6. Claude reviews, in two workflows, on each new commit of a PR that is not a draft:
+   - review-prepare.yml runs the PR's code with a read-only token and no secrets. It runs uv sync, ruff and pytest, and uploads the diff, the changed files and the check results.
+   - claude-review.yml then runs from main and never runs PR code. It checks that input and fetches the linked issue, the earlier reviews and the round number. It then runs the Claude Code GitHub Action (anthropics/claude-code-action) with read-only GitHub permissions and no command tools.
+   - Claude follows the review procedure and writes a review and a verdict. A separate job posts the review as the GitHub Actions bot, approve or request changes, on the commit that was reviewed.
 7. Codex fixes: if Claude requests changes in round 1 or 2, the workflow comments on the PR from the owner's account: "@codex fix every item under Blocking in the latest review. Follow AGENTS.md." Codex pushes a fix, and step 6 runs again.
 8. Stop or merge: if Claude still requests changes in round 3, the PR gets the label needs-human and the loop stops. When Claude approves and CI passes, the owner reads the PR and the review, then merges.
 
@@ -291,7 +296,7 @@ Each issue has six parts: the goal in one sentence, a link to the doc section it
 - Claude runs on the owner's Claude subscription, through CLAUDE_CODE_OAUTH_TOKEN. The GitHub Actions bot posts the reviews with the workflow's own GITHUB_TOKEN. GitHub does not let the author of a PR approve it, so the reviewer is a separate account.
 - Turn on "Allow GitHub Actions to create and approve pull requests" in the repository settings.
 - Any change under .github/ that the issue did not ask for blocks the review, so the agents cannot change their own rules.
-- Secrets: CLAUDE_CODE_OAUTH_TOKEN and AGENT_PAT only. Runs use the ChatGPT plan, the Claude subscription and GitHub Actions minutes.
+- Secrets: CLAUDE_CODE_OAUTH_TOKEN and AGENT_PAT only. Both live in the GitHub environment agents, which releases them only to jobs running on main, so no PR branch can read them, even by editing a workflow. Runs use the ChatGPT plan, the Claude subscription and GitHub Actions minutes.
 - Labels: codex-ready and needs-human.
 - Protect the main branch: require CI to pass before a merge.
 - docs/automation.md in the repository holds the full setup steps.

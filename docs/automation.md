@@ -28,10 +28,11 @@ Only `codex-ready` starts the automation. Milestones and the other labels are fo
 
 1. **Start.** The owner adds the label `codex-ready` to an issue. The workflow `codex-start.yml` comments on the issue: "@codex implement this issue. Follow AGENTS.md. Open a pull request that closes #n."
 2. **Implement.** Codex reads the comment, works in its own cloud environment, and opens a pull request.
-3. **Review.** On every new commit of the pull request, the workflow `claude-review.yml` runs:
-   - A script writes the review inputs to `_review/`: the pull request body, the full diff against the base branch, the linked issue (from "Closes #n"), the round number and the earlier reviews.
-   - Claude follows `.github/prompts/claude-review.md`. It runs ruff and pytest, checks the change against the issue and the docs, and writes `_review/review.md` and `_review/verdict.txt`.
-   - A script posts the review on the pull request as github-actions[bot]: approve, or request changes.
+3. **Review.** On every new commit of a pull request that is not a draft, two workflows run, one after the other:
+   - `review-prepare.yml` runs on the pull request's own code. It has a read-only token, no secrets and no environment. It runs uv sync, ruff and pytest, records their results without failing, and uploads the review input as an artifact: the PR number, the head SHA, the full diff against the base, the full text of every changed file, and the check results.
+   - `claude-review.yml` starts when that run completes. It runs from main and checks out main only, never pull request code. It treats the artifact as untrusted data: the PR number must be numeric, and the SHA must be a 40-character hex string that matches the run GitHub reports. If the pull request's head is no longer that SHA, it stops, because a newer run is coming. Otherwise it fetches the linked issue (from "Closes #n"), the earlier reviews and the round number from the GitHub API.
+   - Claude follows `.github/prompts/claude-review.md` with the tools Read, Glob, Grep and Write only. It cannot run commands. It reads the check results from the artifact, checks the change against the issue and the docs, and writes `_review/review.md` and `_review/verdict.txt`. The job that runs Claude has read-only GitHub permissions.
+   - A separate post job submits the review as github-actions[bot], approve or request changes, with `commit_id` set to the reviewed SHA. The review stays attached to the commit Claude actually read.
 4. **Fix.** If Claude requests changes in round 1 or 2, the workflow comments on the pull request: "@codex fix every item under Blocking in the latest review. Follow AGENTS.md." Codex pushes a fix, and step 3 runs again.
 5. **Stop or merge.** If round 3 still requests changes, the pull request gets the label `needs-human` and the loop stops. When Claude approves and CI passes, the owner reads the pull request and the review, then merges. Nothing merges on its own.
 
@@ -40,20 +41,32 @@ The round is the number of earlier change requests by github-actions[bot] on the
 Other rules of the loop:
 
 - `ci.yml` runs ruff and pytest on every pull request and on every push to main. Until pyproject.toml exists it skips both and passes.
-- Only one review runs per pull request at a time. A push during a review waits for it; a running review is never cancelled. If the pull request moved on while Claude was reviewing, the old verdict is not posted, and the waiting run reviews the new commit.
-- Reviews skip draft pull requests, pull requests from forks, and pull requests labeled `needs-human`.
+- A newer push cancels the older `review-prepare.yml` run. Only one `claude-review.yml` run per pull request goes at a time, and a running review is never cancelled.
+- Before it asks Codex to fix or adds `needs-human`, the post job checks again that the pull request's head has not moved. If it has, it posts nothing more, because a newer review is coming.
+- Reviews skip draft pull requests, pull requests from forks, closed pull requests, and pull requests labeled `needs-human`.
 - Every comment that mentions @codex is posted with the secret `AGENT_PAT`, so it comes from the owner's account. Codex may ignore mentions from bots.
 - Reviews are posted with the workflow's own `GITHUB_TOKEN`, so the reviewer is github-actions[bot], not the owner and not Codex.
 - Any change under `.github/` that the issue did not ask for is blocking in the review, so the agents cannot change their own rules.
-- Issue and pull request titles and bodies reach the scripts only through environment variables, never written into a workflow command.
+- Issue and pull request titles and bodies reach the scripts only through the GitHub API or environment variables, never written into a workflow command.
+- The check results in the review input come from the pull request's own code, so they can only be as honest as that code. The `test` check from `ci.yml` is the one that guards merges into main.
+
+## Why the secrets live in an environment
+
+Repository secrets are handed to every workflow run, including runs for pull request branches. A pull request can change a workflow file, and for a branch in this repository that changed workflow runs with the repository's secrets. So any branch that Codex pushes could, in principle, read `CLAUDE_CODE_OAUTH_TOKEN` and `AGENT_PAT`.
+
+That is why both secrets live only in the GitHub environment `agents`. Its deployment branch policy allows only main. A job gets the secrets only if it declares `environment: agents` and runs on main. Jobs that start from `workflow_run` (the Claude review) or from issue events (`codex-start.yml`) run on main, so they get them. A job for a pull request runs on the pull request's merge ref, so GitHub refuses it the environment, even if the pull request edits a workflow to ask for it. For the same reason, the repository must keep no repository-level copies of these secrets.
+
+The work is split the same way. `review-prepare.yml` runs pull request code, with no secrets and a read-only token. `claude-review.yml` holds the secrets and never runs pull request code. The job that runs Claude can read GitHub but not write to it. Only the post job can write, and it runs only the post script from main.
 
 | File | Role |
 | --- | --- |
 | `.github/workflows/codex-start.yml` | Asks Codex to implement an issue labeled `codex-ready` |
-| `.github/workflows/claude-review.yml` | Runs the review, posts it, and asks Codex for fixes |
+| `.github/workflows/review-prepare.yml` | Runs the checks on the pull request's code and uploads the review input |
+| `.github/workflows/claude-review.yml` | Runs Claude on the review input from main, posts the review, and asks Codex for fixes |
 | `.github/workflows/ci.yml` | Runs ruff and pytest |
-| `.github/scripts/gather-review-context.sh` | Writes the review inputs to `_review/` |
-| `.github/scripts/post-review.sh` | Posts the review, and adds `needs-human` after round 3 |
+| `.github/scripts/prepare-review-input.sh` | Writes the review input: diff, changed files and check results |
+| `.github/scripts/gather-review-context.sh` | Checks the review input and writes the review context to `_review/` |
+| `.github/scripts/post-review.sh` | Submits the review on the reviewed commit, then asks Codex to fix or adds `needs-human` |
 | `.github/prompts/claude-review.md` | The review procedure Claude follows |
 | `.github/ISSUE_TEMPLATE/task.md` | The Task issue template |
 | `AGENTS.md` | Commands and rules for Codex |
@@ -61,15 +74,17 @@ Other rules of the loop:
 
 ## One-time setup
 
-Do these once, in this order. The repository needs two secrets and nothing else: `CLAUDE_CODE_OAUTH_TOKEN` and `AGENT_PAT`.
+Do these once, in this order. The automation needs two secrets and nothing else, `CLAUDE_CODE_OAUTH_TOKEN` and `AGENT_PAT`, and both go in the `agents` environment.
 
 1. **Connect Codex to GitHub.** In Codex on chatgpt.com, connect your GitHub account and give Codex access to this repository. Create a Codex environment for the repository, so that @codex comments on its issues and pull requests reach Codex. If the environment has a setup script, let it install uv and run `uv sync`.
-2. **Create the Claude token.** On your own computer, with Claude Code installed and signed in to your Claude subscription, run `claude setup-token`. Add the token as the repository secret `CLAUDE_CODE_OAUTH_TOKEN` (Settings, Secrets and variables, Actions).
-3. **Create AGENT_PAT.** In your GitHub settings, create a fine-grained personal access token for this repository only, with read and write access to Issues and Pull requests and nothing else. Add it as the repository secret `AGENT_PAT`. It is only used to post the @codex comments.
-4. **Let Actions approve.** In Settings, Actions, General, under Workflow permissions, turn on "Allow GitHub Actions to create and approve pull requests". Without it, approving reviews fail.
-5. **Check the labels.** The labels `codex-ready` and `needs-human` must exist.
-6. **Protect main.** Add a branch rule for main that requires the CI check `test` to pass before a merge. The check can be picked once `ci.yml` has run once.
-7. **Allow the Codex bot.** When Codex opens its first pull request, look at the pull request's author. If it is a bot (its login ends in `[bot]`), add that login to `allowed_bots` in `.github/workflows/claude-review.yml`, where the TODO is. Until then, the Claude action refuses to review pull requests opened by that bot.
+2. **Create the environment.** Create the GitHub environment `agents` (Settings, Environments). Set its deployment branches to selected branches, with main as the only one.
+3. **Create the Claude token.** On your own computer, with Claude Code installed and signed in to your Claude subscription, run `claude setup-token`. Store the token as the environment secret: `gh secret set CLAUDE_CODE_OAUTH_TOKEN --env agents`.
+4. **Create AGENT_PAT.** In your GitHub settings, create a fine-grained personal access token for this repository only, with read and write access to Issues and Pull requests and nothing else. Store it with `gh secret set AGENT_PAT --env agents`. It is only used to post the @codex comments.
+5. **Remove repository-level copies.** `gh secret list` must not show either secret. Delete any copy with `gh secret delete <name>`.
+6. **Let Actions approve.** In Settings, Actions, General, under Workflow permissions, turn on "Allow GitHub Actions to create and approve pull requests". Without it, approving reviews fail.
+7. **Check the labels.** The labels `codex-ready` and `needs-human` must exist.
+8. **Protect main.** Add a branch rule for main that requires the CI check `test` to pass before a merge. The check can be picked once `ci.yml` has run once.
+9. **Allow the Codex bot.** When Codex opens its first pull request, look at the pull request's author. If it is a bot (its login ends in `[bot]`), add that login to `allowed_bots` in `.github/workflows/claude-review.yml`, where the TODO is. Until then, the Claude action refuses to review runs that bot started.
 
 ## Day-to-day use
 

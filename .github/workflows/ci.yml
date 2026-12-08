@@ -33,9 +33,15 @@ jobs:
         if: steps.project.outputs.exists == 'true'
         uses: astral-sh/setup-uv@v10.4.2
 
+      # With uv.lock, the install fails if the lock file is out of date with pyproject.toml.
       - name: Install dependencies
         if: steps.project.outputs.exists == 'true'
-        run: uv sync --all-extras
+        run: |
+          if [ -f uv.lock ]; then
+            uv sync --locked --all-extras
+          else
+            uv sync --all-extras
+          fi
 
       - name: Ruff
         if: steps.project.outputs.exists == 'true'
