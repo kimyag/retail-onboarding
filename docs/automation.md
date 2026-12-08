@@ -1,5 +1,7 @@
 # Automation
 
+This repository builds its code with two AI agents and one person. Codex, OpenAI's coding agent, writes the code for each GitHub issue. It runs through its GitHub integration on the owner's ChatGPT plan, so no OpenAI API key is involved. Claude reviews each pull request through the Claude Code GitHub Action, on the owner's Claude subscription. The owner, the person who runs the repository, starts each issue and makes every merge.
+
 ## Phases and labels
 
 Issues are grouped into six milestones, one per build phase, worked through in order:
@@ -21,3 +23,58 @@ Every issue carries one label from each of the first three groups. The fourth gr
 - **Status**: `codex-ready` starts Codex on the issue. `needs-human` means the review loop stopped and a person decides what happens next.
 
 Only `codex-ready` starts the automation. Milestones and the other labels are for planning and filtering and never trigger a run. Add `codex-ready` to one issue at a time, after the previous pull request is merged.
+
+## How the loop works
+
+1. **Start.** The owner adds the label `codex-ready` to an issue. The workflow `codex-start.yml` comments on the issue: "@codex implement this issue. Follow AGENTS.md. Open a pull request that closes #n."
+2. **Implement.** Codex reads the comment, works in its own cloud environment, and opens a pull request.
+3. **Review.** On every new commit of the pull request, the workflow `claude-review.yml` runs:
+   - A script writes the review inputs to `_review/`: the pull request body, the full diff against the base branch, the linked issue (from "Closes #n"), the round number and the earlier reviews.
+   - Claude follows `.github/prompts/claude-review.md`. It runs ruff and pytest, checks the change against the issue and the docs, and writes `_review/review.md` and `_review/verdict.txt`.
+   - A script posts the review on the pull request as github-actions[bot]: approve, or request changes.
+4. **Fix.** If Claude requests changes in round 1 or 2, the workflow comments on the pull request: "@codex fix every item under Blocking in the latest review. Follow AGENTS.md." Codex pushes a fix, and step 3 runs again.
+5. **Stop or merge.** If round 3 still requests changes, the pull request gets the label `needs-human` and the loop stops. When Claude approves and CI passes, the owner reads the pull request and the review, then merges. Nothing merges on its own.
+
+The round is the number of earlier change requests by github-actions[bot] on the pull request, plus one.
+
+Other rules of the loop:
+
+- `ci.yml` runs ruff and pytest on every pull request and on every push to main. Until pyproject.toml exists it skips both and passes.
+- Only one review runs per pull request at a time. A push during a review waits for it; a running review is never cancelled. If the pull request moved on while Claude was reviewing, the old verdict is not posted, and the waiting run reviews the new commit.
+- Reviews skip draft pull requests, pull requests from forks, and pull requests labeled `needs-human`.
+- Every comment that mentions @codex is posted with the secret `AGENT_PAT`, so it comes from the owner's account. Codex may ignore mentions from bots.
+- Reviews are posted with the workflow's own `GITHUB_TOKEN`, so the reviewer is github-actions[bot], not the owner and not Codex.
+- Any change under `.github/` that the issue did not ask for is blocking in the review, so the agents cannot change their own rules.
+- Issue and pull request titles and bodies reach the scripts only through environment variables, never written into a workflow command.
+
+| File | Role |
+| --- | --- |
+| `.github/workflows/codex-start.yml` | Asks Codex to implement an issue labeled `codex-ready` |
+| `.github/workflows/claude-review.yml` | Runs the review, posts it, and asks Codex for fixes |
+| `.github/workflows/ci.yml` | Runs ruff and pytest |
+| `.github/scripts/gather-review-context.sh` | Writes the review inputs to `_review/` |
+| `.github/scripts/post-review.sh` | Posts the review, and adds `needs-human` after round 3 |
+| `.github/prompts/claude-review.md` | The review procedure Claude follows |
+| `.github/ISSUE_TEMPLATE/task.md` | The Task issue template |
+| `AGENTS.md` | Commands and rules for Codex |
+| `CLAUDE.md` | Pointers for Claude |
+
+## One-time setup
+
+Do these once, in this order. The repository needs two secrets and nothing else: `CLAUDE_CODE_OAUTH_TOKEN` and `AGENT_PAT`.
+
+1. **Connect Codex to GitHub.** In Codex on chatgpt.com, connect your GitHub account and give Codex access to this repository. Create a Codex environment for the repository, so that @codex comments on its issues and pull requests reach Codex. If the environment has a setup script, let it install uv and run `uv sync`.
+2. **Create the Claude token.** On your own computer, with Claude Code installed and signed in to your Claude subscription, run `claude setup-token`. Add the token as the repository secret `CLAUDE_CODE_OAUTH_TOKEN` (Settings, Secrets and variables, Actions).
+3. **Create AGENT_PAT.** In your GitHub settings, create a fine-grained personal access token for this repository only, with read and write access to Issues and Pull requests and nothing else. Add it as the repository secret `AGENT_PAT`. It is only used to post the @codex comments.
+4. **Let Actions approve.** In Settings, Actions, General, under Workflow permissions, turn on "Allow GitHub Actions to create and approve pull requests". Without it, approving reviews fail.
+5. **Check the labels.** The labels `codex-ready` and `needs-human` must exist.
+6. **Protect main.** Add a branch rule for main that requires the CI check `test` to pass before a merge. The check can be picked once `ci.yml` has run once.
+7. **Allow the Codex bot.** When Codex opens its first pull request, look at the pull request's author. If it is a bot (its login ends in `[bot]`), add that login to `allowed_bots` in `.github/workflows/claude-review.yml`, where the TODO is. Until then, the Claude action refuses to review pull requests opened by that bot.
+
+## Day-to-day use
+
+- Add `codex-ready` only when the issue is final: Codex starts as soon as the label appears.
+- Treat Claude's verdict as advice. Check the code next to the review before you merge.
+- A pull request labeled `needs-human` is yours: fix it and merge it by hand, or close it and start the issue again.
+- To redo an issue, close its pull request and delete the branch, then take `codex-ready` off the issue and put it back on.
+- Codex runs count against the ChatGPT plan, reviews against the Claude subscription, and every job uses GitHub Actions minutes.
