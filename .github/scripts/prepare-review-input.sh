@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Runs in review-prepare.yml on the pull request's own code, with a read-only token and no secrets.
-# Writes the review input to review-input/: the PR number, the head SHA, the full diff against the
-# base, the full text of every changed file, and the results of uv sync, ruff and pytest.
+# Writes the review input to $RUNNER_TEMP/review-input/: the PR number, the head SHA, the full diff
+# against the base, the full text of every changed file, and the results of uv sync, ruff and pytest.
+# It lives outside the checkout, so pytest and ruff never see the copied files.
 #
-# Environment: PR_NUMBER, HEAD_SHA, BASE_SHA.
+# Environment: PR_NUMBER, HEAD_SHA, BASE_SHA, RUNNER_TEMP (set by the runner).
 # The checks never fail this script: their exit codes and output are recorded instead.
 set -euo pipefail
 
-out=review-input
+out="${RUNNER_TEMP:?RUNNER_TEMP must be set}/review-input"
 rm -rf "$out"
 mkdir -p "$out/files" "$out/checks"
 

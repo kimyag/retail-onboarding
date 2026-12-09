@@ -64,7 +64,7 @@ The work is split the same way. `review-prepare.yml` runs pull request code, wit
 | `.github/workflows/review-prepare.yml` | Runs the checks on the pull request's code and uploads the review input |
 | `.github/workflows/claude-review.yml` | Runs Claude on the review input from main, posts the review, and asks Codex for fixes |
 | `.github/workflows/ci.yml` | Runs ruff and pytest |
-| `.github/scripts/prepare-review-input.sh` | Writes the review input: diff, changed files and check results |
+| `.github/scripts/prepare-review-input.sh` | Writes the review input (diff, changed files and check results) to the runner's temp folder, outside the checkout, so pytest and ruff never see the copies |
 | `.github/scripts/gather-review-context.sh` | Checks the review input and writes the review context to `_review/` |
 | `.github/scripts/post-review.sh` | Submits the review on the reviewed commit, then asks Codex to fix or adds `needs-human` |
 | `.github/prompts/claude-review.md` | The review procedure Claude follows |
@@ -84,7 +84,7 @@ Do these once, in this order. The automation needs two secrets and nothing else,
 6. **Let Actions approve.** In Settings, Actions, General, under Workflow permissions, turn on "Allow GitHub Actions to create and approve pull requests". Without it, approving reviews fail.
 7. **Check the labels.** The labels `codex-ready` and `needs-human` must exist.
 8. **Protect main.** Add a branch rule for main that requires the CI check `test` to pass before a merge. The check can be picked once `ci.yml` has run once.
-9. **Allow the Codex bot.** When Codex opens its first pull request, look at the pull request's author. If it is a bot (its login ends in `[bot]`), add that login to `allowed_bots` in `.github/workflows/claude-review.yml`, where the TODO is. Until then, the Claude action refuses to review runs that bot started.
+9. **Check the Codex bot.** The Claude action refuses runs started by a bot unless the bot is listed in `allowed_bots` in `.github/workflows/claude-review.yml`. It lists `chatgpt-codex-connector[bot]`, the account Codex uses on GitHub: it reacts to `@codex` comments and posts Codex's reviews. If Codex's first pull request shows a different bot as its author, add that login there too.
 
 ## Day-to-day use
 

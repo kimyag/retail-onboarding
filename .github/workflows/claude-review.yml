@@ -65,9 +65,8 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
-          # TODO: add the Codex bot login here, for example "name[bot]". It shows as the author of
-          # Codex's first pull request. Until it is listed, the action refuses to review runs that bot started.
-          allowed_bots: ""
+          # The account Codex uses on GitHub. The action refuses runs started by bots that are not listed.
+          allowed_bots: "chatgpt-codex-connector[bot]"
           prompt: |
             Review pull request #${{ steps.context.outputs.pr_number }} by following .github/prompts/claude-review.md step by step.
             All inputs are in _review/. Write _review/review.md and _review/verdict.txt, and change no other file.
