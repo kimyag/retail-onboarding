@@ -14,7 +14,7 @@ build/
 dist/
 *.egg-info/
 
-_review/
+_task/
 data/raw/*
 !data/raw/.gitkeep
 data/planted/*

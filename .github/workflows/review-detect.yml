@@ -1,0 +1,44 @@
+# Fix loop, stage 1 of 2: on every submitted review, with no secrets. If the reviewer is Codex and the
+# review has inline findings, it saves the PR number, the review id and the reviewed commit, and
+# claude-fix.yml takes over from main. See docs/automation.md.
+name: Review detect
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  detect:
+    if: github.event.review.user.login == 'chatgpt-codex-connector[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Count the inline findings
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REVIEWER: ${{ github.event.review.user.login }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REVIEW_ID: ${{ github.event.review.id }}
+          REVIEWED_SHA: ${{ github.event.review.commit_id }}
+          OUT_DIR: ${{ runner.temp }}/review-findings
+        run: python3 .github/scripts/agentloop.py detect
+
+      - name: Save the review pointers
+        if: steps.detect.outputs.findings != '0'
+        uses: actions/upload-artifact@v7
+        with:
+          name: review-findings
+          path: ${{ runner.temp }}/review-findings/
+          if-no-files-found: error
+          retention-days: 7
