@@ -1,0 +1,491 @@
+"""Steps of the issue-to-pull-request loop: Claude implements, Codex reviews.
+
+Standard library only. It calls the git, gh and uv command-line tools.
+See docs/automation.md.
+
+  detect      review-detect.yml: does a Codex review have inline findings?
+  plan-fix    claude-fix.yml: check the review against GitHub, count the round, decide.
+  finish      after Claude, in a job without push rights: commit, check, write a patch.
+  publish-pr  claude-implement.yml: apply the patch, push a new branch, open the PR.
+  push-fix    claude-fix.yml: apply the patch on the PR's branch and push it.
+
+Inputs come from environment variables. Results go to $GITHUB_OUTPUT.
+"""
+
+import argparse
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+CODEX_BOT = "chatgpt-codex-connector[bot]"
+BRANCH_PREFIX = "claude/"
+LAST_FIX_ROUND = 2  # rounds 1 and 2 are fixed; round 3 stops the loop
+CHECK_TIMEOUT = 900
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+NUMBER_RE = re.compile(r"^[0-9]{1,10}$")
+BRANCH_RE = re.compile(r"^claude/[A-Za-z0-9._/-]{1,200}$")
+MENTION_RE = re.compile(r"@(?=[A-Za-z0-9-])")
+CLOSING_RE = re.compile(
+    r"\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(\s*:?\s+)#(\d+)", re.IGNORECASE
+)
+
+
+class Stop(Exception):
+    """A reason to post nothing more. Not an error."""
+
+
+# Helpers
+
+
+def fail(message):
+    print(f"::error::{message}")
+    sys.exit(1)
+
+
+def notice(message):
+    print(f"::notice::{message}")
+
+
+def env(name, default=None):
+    value = os.environ.get(name, default)
+    if value is None:
+        fail(f"{name} is not set.")
+    return value
+
+
+def set_output(name, value):
+    value = str(value).replace("\n", " ")
+    print(f"{name}={value}")
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as out:
+            out.write(f"{name}={value}\n")
+
+
+def run(cmd, *, check=True, timeout=None, input_text=None):
+    result = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        input=input_text,
+        check=False,
+    )
+    if check and result.returncode != 0:
+        fail(f"{' '.join(cmd[:3])} failed: {result.stderr.strip()[-500:]}")
+    return result
+
+
+def run_check(cmd):
+    """Run a check that may fail or hang; return (exit code, output)."""
+    try:
+        result = run(cmd, check=False, timeout=CHECK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return 124, f"Timed out after {CHECK_TIMEOUT} seconds."
+    return result.returncode, result.stdout + result.stderr
+
+
+def gh_json(*args):
+    return json.loads(run(["gh", *args]).stdout or "null")
+
+
+def git(*args, check=True):
+    return run(["git", *args], check=check).stdout.strip()
+
+
+def read_small(path, limit=64):
+    """Read a short value written by another job. Treat it as untrusted."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read(limit).strip()
+    except FileNotFoundError:
+        fail(f"{path} is missing.")
+
+
+def require(pattern, value, what):
+    if not pattern.match(value):
+        fail(f"{what} is not valid: {value[:80]!r}")
+    return value
+
+
+def branch_name(number, title):
+    """claude/issue-<n>-<short-title>, safe for git and readable."""
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    slug = slug[:40].rstrip("-") or "change"
+    return f"{BRANCH_PREFIX}issue-{number}-{slug}"
+
+
+def protected_paths(paths):
+    """Paths the agents may never change: workflows, and Claude Code settings."""
+    return [
+        path
+        for path in paths
+        if path == ".github"
+        or path.startswith(".github/")
+        or path.startswith(".claude/settings")
+    ]
+
+
+def changed_paths(base):
+    """Every path changed since base. A rename lists both its old and new path."""
+    return git("diff", "--name-only", "--no-renames", f"{base}..HEAD").splitlines()
+
+
+def sanitize(text, limit):
+    """Make agent-written text safe for a PR body: no @mentions, no closing keywords."""
+    text = MENTION_RE.sub("@​", text)
+    text = CLOSING_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}issue {m.group(3)}", text)
+    if len(text) > limit:
+        text = text[:limit].rstrip() + "\n\n(cut)"
+    return text
+
+
+def strip_html_comments(text):
+    return re.sub(r"<!--.*?-->", "", text or "", flags=re.DOTALL).strip()
+
+
+# detect
+
+
+def cmd_detect():
+    reviewer = env("REVIEWER")
+    if reviewer != CODEX_BOT:
+        notice(f"The review is by {reviewer}, not Codex. Nothing to do.")
+        set_output("findings", 0)
+        return
+    repo = env("REPO")
+    pr = require(NUMBER_RE, env("PR_NUMBER"), "PR_NUMBER")
+    review_id = require(NUMBER_RE, env("REVIEW_ID"), "REVIEW_ID")
+    sha = require(SHA_RE, env("REVIEWED_SHA"), "REVIEWED_SHA")
+    comments = gh_json(
+        "api", f"repos/{repo}/pulls/{pr}/reviews/{review_id}/comments?per_page=100"
+    )
+    findings = len(comments or [])
+    set_output("findings", findings)
+    if not findings:
+        notice("The Codex review has no inline findings. Nothing to fix.")
+        return
+    out = Path(env("OUT_DIR"))
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "pr-number.txt").write_text(pr + "\n")
+    (out / "review-id.txt").write_text(review_id + "\n")
+    (out / "reviewed-sha.txt").write_text(sha + "\n")
+    print(f"Codex review {review_id} on {sha} has {findings} inline findings.")
+
+
+# plan-fix
+
+
+def count_round(comments, reviews, review_id, reviewed_sha):
+    """The round of this review: earlier reviewed commits with Codex findings, plus one.
+
+    A commit counts once, however many Codex reviews it got, so a repeated review of the
+    same commit does not use up a round.
+    """
+    codex_commits = {
+        r["id"]: r["commit_id"] for r in reviews if r["user"]["login"] == CODEX_BOT
+    }
+    earlier = {
+        codex_commits[c["pull_request_review_id"]]
+        for c in comments
+        if c["user"]["login"] == CODEX_BOT
+        and c.get("pull_request_review_id") in codex_commits
+        and c["pull_request_review_id"] < review_id
+    }
+    earlier.discard(reviewed_sha)
+    return len(earlier) + 1
+
+
+def findings_markdown(pr, review, findings, round_):
+    lines = [
+        "# Codex review findings",
+        "",
+        f"Pull request #{pr['number']}, branch {pr['head']['ref']}, reviewed commit "
+        f"{review['commit_id']}, round {round_} of {LAST_FIX_ROUND + 1}.",
+        "",
+        "## Review summary",
+        "",
+        strip_html_comments(review.get("body")) or "(none)",
+        "",
+        "## Findings",
+    ]
+    for number, comment in enumerate(findings, start=1):
+        line = comment.get("line") or comment.get("original_line") or "?"
+        lines += [
+            "",
+            f"### {number}. {comment['path']}, line {line}",
+            "",
+            strip_html_comments(comment.get("body")),
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def plan_fix():
+    repo = env("REPO")
+    input_dir = Path(env("INPUT_DIR"))
+    pr_number = require(
+        NUMBER_RE, read_small(input_dir / "pr-number.txt"), "pr-number.txt"
+    )
+    review_id = int(
+        require(NUMBER_RE, read_small(input_dir / "review-id.txt"), "review-id.txt")
+    )
+    sha = require(
+        SHA_RE, read_small(input_dir / "reviewed-sha.txt"), "reviewed-sha.txt"
+    )
+    run_sha = require(SHA_RE, env("RUN_HEAD_SHA"), "RUN_HEAD_SHA")
+    if sha != run_sha:
+        fail(f"The artifact names {sha}, but the run was for {run_sha}.")
+
+    # Everything below comes from the GitHub API, not from the artifact.
+    review = gh_json("api", f"repos/{repo}/pulls/{pr_number}/reviews/{review_id}")
+    if review["user"]["login"] != CODEX_BOT:
+        fail(f"Review {review_id} is by {review['user']['login']}, not Codex.")
+    if review["commit_id"] != sha:
+        fail(f"Review {review_id} is on {review['commit_id']}, not {sha}.")
+
+    pr = gh_json("api", f"repos/{repo}/pulls/{pr_number}")
+    if pr["head"]["ref"] != env("RUN_HEAD_BRANCH"):
+        fail(f"PR #{pr_number} is on {pr['head']['ref']}, not the run's branch.")
+    if (pr["head"]["repo"] or {}).get("full_name") != repo:
+        raise Stop("The pull request comes from a fork.")
+    if pr["state"] != "open":
+        raise Stop("The pull request is closed.")
+    if pr["draft"]:
+        raise Stop("The pull request is a draft.")
+    if not pr["head"]["ref"].startswith(BRANCH_PREFIX):
+        raise Stop("Claude did not open this pull request (no claude/ branch).")
+    if any(label["name"] == "needs-human" for label in pr["labels"]):
+        raise Stop("The pull request is labeled needs-human.")
+    if pr["head"]["sha"] != sha:
+        raise Stop(f"The head moved to {pr['head']['sha']}: a newer review is coming.")
+
+    comments = gh_json("api", f"repos/{repo}/pulls/{pr_number}/comments?per_page=100")
+    findings = [
+        c
+        for c in comments
+        if c.get("pull_request_review_id") == review_id
+        and c["user"]["login"] == CODEX_BOT
+    ]
+    if not findings:
+        raise Stop("The Codex review has no inline findings.")
+    reviews = gh_json("api", f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100")
+    round_ = count_round(comments, reviews, review_id, sha)
+
+    set_output("pr_number", pr_number)
+    set_output("head_sha", sha)
+    set_output("head_ref", pr["head"]["ref"])
+    set_output("round", round_)
+
+    if round_ > LAST_FIX_ROUND:
+        gh_json(
+            "api",
+            "--method",
+            "POST",
+            f"repos/{repo}/issues/{pr_number}/labels",
+            "-f",
+            "labels[]=needs-human",
+        )
+        notice(f"Round {round_} still has findings. Added needs-human; the loop stops.")
+        return "needs-human"
+    if env("AUTO_FIX", "") != "true":
+        notice(f"Round {round_}: AUTO_FIX is not \"true\", so Claude does not fix it.")
+        return "off"
+    out = Path(env("OUT_DIR"))
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "findings.md").write_text(findings_markdown(pr, review, findings, round_))
+    print(f"Round {round_}: Claude fixes {len(findings)} findings on PR #{pr_number}.")
+    return "fix"
+
+
+def cmd_plan_fix():
+    try:
+        action = plan_fix()
+    except Stop as stop:
+        notice(f"{stop} Nothing more is posted.")
+        action = "stop"
+    set_output("action", action)
+
+
+# finish
+
+
+def cmd_finish():
+    base = require(SHA_RE, env("BASE_SHA"), "BASE_SHA")
+    out = Path(env("OUT_DIR"))
+    out.mkdir(parents=True, exist_ok=True)
+    if not git("config", "user.email", check=False):
+        git("config", "user.name", "claude[bot]")
+        git("config", "user.email", "claude[bot]@users.noreply.github.com")
+
+    git("add", "-A")
+    if run(["git", "diff", "--cached", "--quiet"], check=False).returncode:
+        git("commit", "-q", "-m", env("COMMIT_MESSAGE"))
+
+    results = [("uv lock", *run_check(["uv", "lock"]))]
+    if results[0][1] == 0 and git("status", "--porcelain", "uv.lock"):
+        git("add", "uv.lock")
+        git("commit", "-q", "-m", "Update uv.lock")
+    results.append(("ruff", *run_check(["uv", "run", "ruff", "check", "."])))
+    results.append(("pytest", *run_check(["uv", "run", "pytest"])))
+
+    rows = ["| Check | Result |", "| --- | --- |"]
+    for name, code, output in results:
+        rows.append(f"| {name} | {'pass' if code == 0 else f'fail (exit {code})'} |")
+        (out / f"{name.replace(' ', '-')}.txt").write_text(output[-200_000:])
+    (out / "checks.md").write_text("\n".join(rows) + "\n")
+    print("\n".join(rows))
+
+    changed = changed_paths(base)
+    refused = protected_paths(changed)
+    if refused:
+        fail(f"Refused: the change touches {', '.join(refused)}.")
+    if not changed:
+        notice("Claude changed nothing.")
+        set_output("changed", "false")
+        return
+    patch = run(["git", "format-patch", "--binary", "--stdout", f"{base}..HEAD"])
+    (out / "changes.patch").write_text(patch.stdout)
+    (out / "base-sha.txt").write_text(base + "\n")
+    summary = Path("_task/summary.md")
+    if summary.is_file():
+        (out / "summary.md").write_text(summary.read_text(errors="replace")[:4000])
+    set_output("changed", "true")
+
+
+# publish-pr and push-fix
+
+
+def apply_patch(input_dir, base):
+    patch = input_dir / "changes.patch"
+    if not patch.is_file() or not patch.stat().st_size:
+        fail("The patch is empty: Claude changed nothing.")
+    git("config", "user.name", "claude[bot]")
+    git("config", "user.email", "claude[bot]@users.noreply.github.com")
+    result = run(["git", "am", "--3way", str(patch)], check=False)
+    if result.returncode:
+        run(["git", "am", "--abort"], check=False)
+        fail(f"The patch does not apply: {result.stderr.strip()[-500:]}")
+    changed = changed_paths(base)
+    refused = protected_paths(changed)
+    if refused:
+        fail(f"Refused: the change touches {', '.join(refused)}.")
+    return changed
+
+
+def remote_git(repo, command, *args, check=True):
+    """Run a git command against GitHub with PUSH_TOKEN in a header.
+
+    The token never goes into the URL or the git config. It also works when the
+    repository is private.
+    """
+    token = env("PUSH_TOKEN")
+    header = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    print(f"::add-mask::{header}")
+    auth = f"http.https://github.com/.extraheader=AUTHORIZATION: basic {header}"
+    url = f"https://github.com/{repo}.git"
+    return run(["git", "-c", auth, command, url, *args], check=check)
+
+
+def push(repo, branch):
+    remote_git(repo, "push", f"HEAD:refs/heads/{branch}")
+
+
+def cmd_publish_pr():
+    repo = env("REPO")
+    number = require(NUMBER_RE, env("ISSUE_NUMBER"), "ISSUE_NUMBER")
+    title = env("ISSUE_TITLE").strip()[:200] or f"Issue {number}"
+    input_dir = Path(env("INPUT_DIR"))
+    base = require(SHA_RE, read_small(input_dir / "base-sha.txt"), "base-sha.txt")
+    ancestor = run(["git", "merge-base", "--is-ancestor", base, "HEAD"], check=False)
+    if ancestor.returncode:
+        fail(f"{base} is not a commit on main.")
+
+    branch = branch_name(number, title)
+    if remote_git(repo, "ls-remote", "--heads", f"refs/heads/{branch}").stdout.strip():
+        fail(f"The branch {branch} already exists. Delete it to try the issue again.")
+    git("checkout", "-q", "-B", branch, base)
+    changed = apply_patch(input_dir, base)
+    push(repo, branch)
+
+    def part(name, limit):
+        path = input_dir / name
+        if not path.is_file():
+            return ""
+        return sanitize(path.read_text(errors="replace").strip(), limit)
+
+    body = "\n".join(
+        [
+            f"Closes #{number}.",
+            "",
+            "## Summary from Claude",
+            "",
+            part("summary.md", 3000) or "(Claude wrote no summary.)",
+            "",
+            "## Checks run by the workflow",
+            "",
+            part("checks.md", 2000) or "(no results)",
+            "",
+            f"Files changed: {len(changed)}. Run: {env('RUN_URL')}",
+        ]
+    )
+    url = run(
+        [
+            "gh", "pr", "create", "--repo", repo, "--base", "main",
+            "--head", branch, "--title", title, "--body-file", "-",
+        ],
+        input_text=body,
+    ).stdout.strip()
+    print(f"Opened {url}")
+    # Codex reviews a pull request only when asked.
+    run(["gh", "pr", "comment", url, "--body", "@codex review"])
+    run(
+        ["gh", "issue", "edit", number, "--repo", repo]
+        + ["--remove-label", "implement-ready"]
+    )
+    set_output("pr_url", url)
+
+
+def cmd_push_fix():
+    repo = env("REPO")
+    pr = require(NUMBER_RE, env("PR_NUMBER"), "PR_NUMBER")
+    head = require(SHA_RE, env("HEAD_SHA"), "HEAD_SHA")
+    branch = require(BRANCH_RE, env("HEAD_REF"), "HEAD_REF")
+    input_dir = Path(env("INPUT_DIR"))
+    if read_small(input_dir / "base-sha.txt") != head:
+        fail("The patch was not made on the reviewed commit.")
+    current = gh_json("api", f"repos/{repo}/pulls/{pr}")["head"]["sha"]
+    if current != head:
+        notice(f"The head moved to {current}. Nothing is pushed.")
+        return
+    remote_git(repo, "fetch", "-q", "--no-tags", f"refs/heads/{branch}")
+    if git("rev-parse", "FETCH_HEAD") != head:
+        notice("The branch moved. Nothing is pushed.")
+        return
+    git("checkout", "-q", "-B", branch, head)
+    apply_patch(input_dir, head)
+    push(repo, branch)
+    print(f"Pushed {git('rev-parse', '--short', 'HEAD')} to {branch}.")
+    run(["gh", "pr", "comment", pr, "--repo", repo, "--body", "@codex review"])
+
+
+COMMANDS = {
+    "detect": cmd_detect,
+    "plan-fix": cmd_plan_fix,
+    "finish": cmd_finish,
+    "publish-pr": cmd_publish_pr,
+    "push-fix": cmd_push_fix,
+}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("command", choices=sorted(COMMANDS))
+    COMMANDS[parser.parse_args(argv).command]()
+
+
+if __name__ == "__main__":
+    main()
