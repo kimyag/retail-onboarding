@@ -101,6 +101,14 @@ def move_workflow_out_of_github(fakes, repo):
     fakes.git(repo, "mv", ".github/workflows/ci.yml", "old/ci.yml")
 
 
+def add_workflow_with_non_ascii_name(fakes, repo):
+    write_files(repo, {".github/workflows/café.yml": "name: CI\n"})
+
+
+def add_rules_in_non_ascii_directory(fakes, repo):
+    write_files(repo, {"café/AGENTS.md": "more rules\n"})
+
+
 PROTECTED = pytest.mark.parametrize(
     "change, refused",
     [
@@ -108,8 +116,10 @@ PROTECTED = pytest.mark.parametrize(
         (add_nested_claude_md, "server/CLAUDE.md"),
         (delete_claude_md, "CLAUDE.md"),
         (move_workflow_out_of_github, ".github/workflows/ci.yml"),
+        (add_workflow_with_non_ascii_name, ".github/workflows/café.yml"),
+        (add_rules_in_non_ascii_directory, "café/AGENTS.md"),
     ],
-    ids=["edit", "add", "delete", "rename"],
+    ids=["edit", "add", "delete", "rename", "unicode-workflow", "unicode-rule-dir"],
 )
 
 

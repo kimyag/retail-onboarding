@@ -69,17 +69,18 @@ def set_output(name, value):
             out.write(f"{name}={value}\n")
 
 
-def run(cmd, *, check=True, timeout=None, input_text=None):
+def run(cmd, *, check=True, timeout=None, input_text=None, text=True):
     result = subprocess.run(
         cmd,
         capture_output=True,
-        text=True,
+        text=text,
         timeout=timeout,
         input=input_text,
         check=False,
     )
     if check and result.returncode != 0:
-        fail(f"{' '.join(cmd[:3])} failed: {result.stderr.strip()[-500:]}")
+        stderr = result.stderr if text else os.fsdecode(result.stderr)
+        fail(f"{' '.join(cmd[:3])} failed: {stderr.strip()[-500:]}")
     return result
 
 
@@ -156,7 +157,11 @@ def protected_paths(paths):
 
 def changed_paths(base):
     """Every path changed since base. A rename lists both its old and new path."""
-    return git("diff", "--name-only", "--no-renames", f"{base}..HEAD").splitlines()
+    result = run(
+        ["git", "diff", "--name-only", "-z", "--no-renames", f"{base}..HEAD"],
+        text=False,
+    )
+    return os.fsdecode(result.stdout).split("\0")[:-1]
 
 
 def sanitize(text, limit):
