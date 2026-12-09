@@ -3,7 +3,7 @@
 from mcp.server.fastmcp import FastMCP
 
 from server import __version__
-from server.tools import facts
+from server.tools import checks, facts
 
 mcp = FastMCP("retail-onboarding")
 
@@ -18,6 +18,11 @@ mcp.tool()(facts.list_tables)
 mcp.tool()(facts.profile_table)
 mcp.tool()(facts.date_coverage)
 mcp.tool()(facts.run_sql)
+mcp.tool()(checks.check_duplicates)
+mcp.tool()(checks.find_negative_sales)
+mcp.tool()(checks.find_store_gaps)
+mcp.tool()(checks.check_join_coverage)
+mcp.tool()(checks.check_units)
 
 
 if __name__ == "__main__":
