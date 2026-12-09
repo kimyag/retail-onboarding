@@ -1,0 +1,119 @@
+# Second half of the review. Runs from main when review-prepare.yml completes, checks out main only,
+# and treats the uploaded review input as untrusted data. It never checks out or runs pull request code.
+# See docs/automation.md.
+name: Claude review
+
+on:
+  workflow_run:
+    workflows: [Review prepare]
+    types: [completed]
+
+# One review per pull request at a time, never cancelled while it runs.
+concurrency:
+  group: claude-review-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  review:
+    # Only finished runs for pull requests from this repository.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: agents
+    # Read-only: this job runs Claude.
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: read
+    outputs:
+      skip: ${{ steps.context.outputs.skip }}
+      pr_number: ${{ steps.context.outputs.pr_number }}
+      head_sha: ${{ steps.context.outputs.head_sha }}
+      round: ${{ steps.context.outputs.round }}
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download the review input
+        uses: actions/download-artifact@v8
+        with:
+          name: review-input
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/review-input
+
+      - name: Check the input and gather the review context
+        id: context
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          INPUT_DIR: ${{ runner.temp }}/review-input
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: bash .github/scripts/gather-review-context.sh
+
+      - name: Claude review
+        if: steps.context.outputs.skip == 'false'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          # The account Codex uses on GitHub. The action refuses runs started by bots that are not listed.
+          allowed_bots: "chatgpt-codex-connector[bot]"
+          prompt: |
+            Review pull request #${{ steps.context.outputs.pr_number }} by following .github/prompts/claude-review.md step by step.
+            All inputs are in _review/. Write _review/review.md and _review/verdict.txt, and change no other file.
+          claude_args: >-
+            --allowedTools "Read,Glob,Grep,Write" --disallowedTools "Bash,WebFetch,WebSearch"
+
+      - name: Upload the review
+        if: steps.context.outputs.skip == 'false'
+        uses: actions/upload-artifact@v7
+        with:
+          name: review-output
+          path: |
+            _review/review.md
+            _review/verdict.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  post:
+    needs: review
+    if: needs.review.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: agents
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download the review
+        uses: actions/download-artifact@v8
+        with:
+          name: review-output
+          path: _review
+
+      - name: Post the review
+        env:
+          # GITHUB_TOKEN, so the reviewer is github-actions[bot].
+          GH_TOKEN: ${{ github.token }}
+          # Only for the comment that asks Codex to fix: it must come from the owner's account.
+          AGENT_PAT: ${{ secrets.AGENT_PAT }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.review.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.review.outputs.head_sha }}
+          ROUND: ${{ needs.review.outputs.round }}
+        run: bash .github/scripts/post-review.sh

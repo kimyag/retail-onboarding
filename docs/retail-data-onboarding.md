@@ -212,15 +212,18 @@ retail-onboarding/
     agents/
       profiler.md  mapper.md  critic.md
   .github/
-    ISSUE_TEMPLATE/task.md
-    codex/prompts/
-      implement.md  fix.md   # instructions for Codex
+    ISSUE_TEMPLATE/task.md   # the Task issue template
     prompts/
       claude-review.md       # review procedure for Claude
     scripts/
-      publish.sh  review_context.sh  post_review.sh
+      prepare-review-input.sh   # diff, changed files and check results of a PR
+      gather-review-context.sh  # checks that input, writes the review context to _review/
+      post-review.sh         # posts the review, asks Codex to fix or adds needs-human
     workflows/
-      ci.yml  codex-implement.yml  agent-review.yml
+      codex-start.yml        # codex-ready label: asks Codex to implement the issue
+      review-prepare.yml     # each PR commit: checks on the PR's code, no secrets
+      claude-review.yml      # from main: Claude reviews, Codex fixes in rounds 1 and 2
+      ci.yml                 # ruff and pytest
   data/
     raw/favorita_sample/  raw/m5_sample/
     planted/favorita_planted/  planted/answer_key.json
@@ -254,7 +257,9 @@ Each step is tracked as GitHub issues, grouped by milestone.
 
 Codex writes the code, Claude reviews it, and the project owner makes the final merge. GitHub issues and pull requests connect the three. Tests and a written review checklist decide whether a change passes, not the agents' own opinion.
 
-The build loop runs from issue to merge. The owner adds codex-ready to an issue, Codex writes the change and the pipeline opens a PR, CI runs the tests, and Claude reviews the PR and approves it or requests changes. When Claude approves and CI passes, the owner merges.
+Codex runs through its GitHub integration, on the owner's ChatGPT plan. Claude runs through the Claude Code GitHub Action, on the owner's Claude subscription. There is no OpenAI API key.
+
+The build loop runs from issue to merge. The owner adds codex-ready to an issue, Codex writes the change and opens a PR, CI runs the tests, and Claude reviews the PR and approves it or requests changes. When Claude approves and CI passes, the owner merges.
 
 When Claude requests changes, the PR goes back to Codex. After three rounds of requested changes, the loop stops and the owner steps in.
 
@@ -262,11 +267,14 @@ When Claude requests changes, the PR goes back to Codex. After three rounds of r
 
 1. Define the docs: docs/retail-data-onboarding.md, docs/data-model.md and docs/tools.md. They are the source of truth for every issue and review.
 2. Open the issues: one issue per build step, from the Task issue template. The owner reads each issue and adds the label codex-ready. The label starts the automation.
-3. Codex implements: codex-implement.yml runs the Codex GitHub Action (openai/codex-action) on the issue, with no network and no right to push. Codex saves its changes as a patch.
-4. The pipeline publishes: a second job applies the patch, updates uv.lock, runs ruff and pytest, pushes the branch `codex/issue-<n>`, and opens a PR that closes the issue and lists the check results.
-5. CI runs: ci.yml runs the linter and the tests on every PR and on every push to main.
-6. Claude reviews: agent-review.yml runs the Claude Code GitHub Action (anthropics/claude-code-action) on each new PR commit. Claude reads the issue, the linked doc sections and the change, runs the tests, follows the review checklist, and writes a review and a verdict. The workflow posts the review as the GitHub Actions bot: approve, or request changes.
-7. Codex fixes: if Claude requests changes in round 1 or 2, the same workflow runs Codex on the review. A separate job pushes the fix, and step 6 runs again.
+3. Codex starts: codex-start.yml comments on the issue from the owner's account: "@codex implement this issue. Follow AGENTS.md. Open a pull request that closes #n."
+4. Codex implements: Codex works in its cloud environment, through its GitHub integration, and opens a PR that closes the issue.
+5. CI runs: ci.yml runs ruff and pytest on every PR and on every push to main.
+6. Claude reviews, in two workflows, on each new commit of a PR that is not a draft:
+   - review-prepare.yml runs the PR's code with a read-only token and no secrets. It runs uv sync, ruff and pytest, and uploads the diff, the changed files and the check results.
+   - claude-review.yml then runs from main and never runs PR code. It checks that input and fetches the linked issue, the earlier reviews and the round number. It then runs the Claude Code GitHub Action (anthropics/claude-code-action) with read-only GitHub permissions and no command tools.
+   - Claude follows the review procedure and writes a review and a verdict. A separate job posts the review as the GitHub Actions bot, approve or request changes, on the commit that was reviewed.
+7. Codex fixes: if Claude requests changes in round 1 or 2, the workflow comments on the PR from the owner's account: "@codex fix every item under Blocking in the latest review. Follow AGENTS.md." Codex pushes a fix, and step 6 runs again.
 8. Stop or merge: if Claude still requests changes in round 3, the PR gets the label needs-human and the loop stops. When Claude approves and CI passes, the owner reads the PR and the review, then merges.
 
 ### Issue template
@@ -277,25 +285,23 @@ Each issue has six parts: the goal in one sentence, a link to the doc section it
 
 | File | Read by | Contains |
 | --- | --- | --- |
-| AGENTS.md | Codex | Setup, commands, code style and the project rules |
-| .github/codex/prompts/implement.md | Codex | How to implement one issue, and the format of the final message |
-| .github/codex/prompts/fix.md | Codex | How to address a review |
+| AGENTS.md | Codex | Commands, code style, the project rules, and the rules for implementing an issue and fixing a review |
 | .github/prompts/claude-review.md | Claude | Review steps, checklist, verdict rules and the review format |
 | CLAUDE.md | Claude | Pointers to AGENTS.md, the project document and the review procedure |
 
 ### Setup rules
 
-- Codex never holds a token that can push. Its changes leave its job only as a patch, and a separate job checks and pushes them.
-- Pushes and PRs use AGENT_PAT: a fine-grained personal access token for this repository only, with read and write access to Contents, Pull requests and Issues, and no Workflows permission. Events made with the default GITHUB_TOKEN do not start other workflows, so CI and the review would never run.
-- The owner's token opens the PRs, and the GitHub Actions bot posts the reviews. GitHub does not let the author of a PR approve it.
+- Codex runs through its GitHub integration, on the owner's ChatGPT plan. There is no OpenAI API key.
+- Every comment that mentions @codex is posted with AGENT_PAT: a fine-grained personal access token for this repository only, with read and write access to Issues and Pull requests. The comments come from the owner's account, because Codex may ignore mentions from bots.
+- Claude runs on the owner's Claude subscription, through CLAUDE_CODE_OAUTH_TOKEN. The GitHub Actions bot posts the reviews with the workflow's own GITHUB_TOKEN. GitHub does not let the author of a PR approve it, so the reviewer is a separate account.
 - Turn on "Allow GitHub Actions to create and approve pull requests" in the repository settings.
-- The pipeline refuses any patch that changes .github/, so the agents cannot change their own rules.
-- Secrets: OPENAI_API_KEY for Codex, CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY for Claude, and AGENT_PAT. Each run uses API credit and GitHub Actions minutes.
+- Any change under .github/ that the issue did not ask for blocks the review, so the agents cannot change their own rules.
+- Secrets: CLAUDE_CODE_OAUTH_TOKEN and AGENT_PAT only. Both live in the GitHub environment agents, which releases them only to jobs running on main, so no PR branch can read them, even by editing a workflow. Runs use the ChatGPT plan, the Claude subscription and GitHub Actions minutes.
 - Labels: codex-ready and needs-human.
 - Protect the main branch: require CI to pass before a merge.
 - docs/automation.md in the repository holds the full setup steps.
 
-Sources: [Codex GitHub Action](https://developers.openai.com/codex/github-action) · [openai/codex-action](https://github.com/openai/codex-action) · [Codex in GitHub](https://developers.openai.com/codex/integrations/github) · [Claude Code GitHub Actions](https://code.claude.com/docs/en/github-actions)
+Sources: [Codex in GitHub](https://developers.openai.com/codex/integrations/github) · [Claude Code GitHub Actions](https://code.claude.com/docs/en/github-actions) · [anthropics/claude-code-action](https://github.com/anthropics/claude-code-action)
 
 ## Open decisions
 
@@ -305,5 +311,5 @@ Each open decision has a default, so work can start before it is settled.
 | --- | --- | --- |
 | Unclear fixes during a run | Stop and ask the user, or apply the safest choice and list it | Apply the safest choice, flag it, and add it to the client questions |
 | Agent runtime | Claude Code subagents, or the Claude Agent SDK in Python | Claude Code subagents, so the skill, agents and server live in one repository |
-| How Codex is started | The Codex GitHub Action with an API key, or Codex cloud through @codex comments | The Codex GitHub Action, because it can run as an automatic loop |
+| How Codex is started | The Codex GitHub Action with an API key, or Codex cloud through @codex comments | Codex cloud through @codex comments, on the ChatGPT plan, so no OpenAI API key is needed |
 | Final merge | The owner merges, or the PR merges itself after approval | The owner merges |

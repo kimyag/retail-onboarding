@@ -1,0 +1,52 @@
+# Lint and test every pull request and every push to main. See docs/automation.md.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Until the repository skeleton adds pyproject.toml there is nothing to check, so the job passes.
+      - name: Look for pyproject.toml
+        id: project
+        run: |
+          if [ -f pyproject.toml ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No pyproject.toml yet, so ruff and pytest are skipped."
+          fi
+
+      - name: Set up uv
+        if: steps.project.outputs.exists == 'true'
+        uses: astral-sh/setup-uv@v10.4.2
+
+      # With uv.lock, the install fails if the lock file is out of date with pyproject.toml.
+      - name: Install dependencies
+        if: steps.project.outputs.exists == 'true'
+        run: |
+          if [ -f uv.lock ]; then
+            uv sync --locked --all-extras
+          else
+            uv sync --all-extras
+          fi
+
+      - name: Ruff
+        if: steps.project.outputs.exists == 'true'
+        run: uv run ruff check .
+
+      - name: Pytest
+        if: steps.project.outputs.exists == 'true'
+        run: uv run pytest
