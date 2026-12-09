@@ -152,21 +152,23 @@ jobs:
                and explain why in your summary.
             3. Add or update tests for what you fix.
             4. Run `uv run ruff check .` and `uv run pytest`, and fix the code until both pass.
-            5. Commit your work with git add and git commit. Do not push.
+            5. Delete any scratch, debug or temporary files you created, with rm. Then commit
+               your work with git add and git commit, naming the files that belong to the change
+               (not git add -A or git add .). Do not push. The workflow publishes only your commits
+               and drops anything you leave uncommitted.
             6. Write a short plain-text summary of the fix, 3 to 6 lines, to _task/summary.md.
 
             Never change anything under .github/, .claude/settings*.json, or any AGENTS.md or CLAUDE.md:
             the workflow refuses such changes.
           claude_args: >-
-            --allowedTools "Read,Glob,Grep,Edit,Write,Bash(uv sync:*),Bash(uv lock:*),Bash(uv add:*),Bash(uv remove:*),Bash(uv run ruff:*),Bash(uv run pytest:*),Bash(git status:*),Bash(git diff:*),Bash(git add:*),Bash(git commit:*)"
+            --allowedTools "Read,Glob,Grep,Edit,Write,Bash(uv sync:*),Bash(uv lock:*),Bash(uv add:*),Bash(uv remove:*),Bash(uv run ruff:*),Bash(uv run pytest:*),Bash(rm:*),Bash(git status:*),Bash(git diff:*),Bash(git add:*),Bash(git commit:*)"
             --disallowedTools "WebFetch,WebSearch"
 
-      - name: Commit, check and write the patch
+      - name: Drop what Claude did not commit, check and write the patch
         id: finish
         env:
           BASE_SHA: ${{ needs.plan.outputs.head_sha }}
           OUT_DIR: ${{ runner.temp }}/claude-output
-          COMMIT_MESSAGE: Fix Codex review round ${{ needs.plan.outputs.round }}
         run: python3 "$RUNNER_TEMP/agentloop.py" finish
 
       - name: Upload the patch
