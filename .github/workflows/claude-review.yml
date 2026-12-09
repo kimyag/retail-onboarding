@@ -112,6 +112,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           # Only for the comment that asks Codex to fix: it must come from the owner's account.
           AGENT_PAT: ${{ secrets.AGENT_PAT }}
+          # Switch for that comment: only "true" turns it on. Set with gh variable set CODEX_AUTOFIX.
+          CODEX_AUTOFIX: ${{ vars.CODEX_AUTOFIX }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ needs.review.outputs.pr_number }}
           HEAD_SHA: ${{ needs.review.outputs.head_sha }}
