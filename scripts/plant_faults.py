@@ -206,8 +206,8 @@ def main(argv=None):
     missing = [n for n in REQUIRED if not (args.input / n).is_file()]
     if missing:
         sys.exit(f"error: not found in {args.input}: {', '.join(missing)}")
-    if args.out.resolve() == args.input.resolve():
-        sys.exit("error: --out must not be the input folder")
+    if args.out.resolve().is_relative_to(args.input.resolve()):
+        sys.exit("error: --out must not be the input folder or inside it")
     if args.key.resolve().is_relative_to(args.input.resolve()):
         sys.exit("error: --key must not be inside the input folder")
     key = plant(args.input, args.out, args.seed)

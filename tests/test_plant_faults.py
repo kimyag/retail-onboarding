@@ -160,6 +160,23 @@ def test_refuses_input_as_output(sample, tmp_path):
         plant_faults.main(["--input", str(sample), "--out", str(sample)])
 
 
+def test_refuses_output_inside_input(sample, tmp_path):
+    names = sorted(p.name for p in sample.iterdir())
+    with pytest.raises(SystemExit):
+        plant_faults.main(
+            [
+                "--input",
+                str(sample),
+                "--out",
+                str(sample / "planted"),
+                "--key",
+                str(tmp_path / "key.json"),
+            ]
+        )
+    assert sorted(p.name for p in sample.iterdir()) == names
+    assert not (tmp_path / "key.json").exists()
+
+
 def test_refuses_key_inside_input(sample, tmp_path):
     before = (sample / "train.csv").read_bytes()
     with pytest.raises(SystemExit):
