@@ -3,7 +3,8 @@
     "retail-onboarding": {
       "type": "stdio",
       "command": "uv",
-      "args": ["run", "python", "-m", "server.main"]
+      "args": ["run", "python", "-m", "server.main"],
+      "env": { "RAW_DATA_DIR": "data/raw/favorita_sample" }
     }
   }
 }
