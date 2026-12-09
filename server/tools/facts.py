@@ -7,6 +7,7 @@ environment variable RAW_DATA_DIR. A bad table, column or query gives
 """
 
 import datetime
+import inspect
 import os
 import re
 from decimal import Decimal
@@ -99,6 +100,10 @@ def _tool(function):
         finally:
             connection.close()
 
+    # The connection is injected, so it is not part of the public signature.
+    signature = inspect.signature(function)
+    parameters = list(signature.parameters.values())[1:]
+    wrapper.__signature__ = signature.replace(parameters=parameters)
     return wrapper
 
 

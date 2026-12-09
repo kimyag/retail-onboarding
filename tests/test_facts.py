@@ -124,3 +124,27 @@ def test_tools_are_registered():
 
     names = {tool.name for tool in asyncio.run(mcp.list_tools())}
     assert {"list_tables", "profile_table", "date_coverage", "run_sql"} <= names
+
+
+def test_connection_is_not_in_the_mcp_schema():
+    import asyncio
+
+    tools = {tool.name: tool for tool in asyncio.run(mcp.list_tools())}
+    assert tools["list_tables"].inputSchema.get("properties", {}) == {}
+    assert tools["profile_table"].inputSchema["required"] == ["table"]
+    assert tools["date_coverage"].inputSchema["required"] == ["table", "date_column"]
+    assert tools["run_sql"].inputSchema["required"] == ["sql"]
+
+
+def test_tools_work_through_mcp_calls(raw):
+    import asyncio
+
+    def call(name, arguments):
+        content = asyncio.run(mcp.call_tool(name, arguments))
+        return json.loads(content[0].text)
+
+    assert call("list_tables", {})["tables"][0]["table"] == "sales"
+    assert call("profile_table", {"table": "sales"})["row_count"] == 7
+    coverage = call("date_coverage", {"table": "sales", "date_column": "day"})
+    assert coverage["first_date"] == "2024-01-01"
+    assert call("run_sql", {"sql": "SELECT 1 AS x"})["rows"] == [[1]]
