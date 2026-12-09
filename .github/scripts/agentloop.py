@@ -309,6 +309,14 @@ def plan_fix():
     if not findings:
         raise Stop("The Codex review has no inline findings.")
     reviews = gh_list(f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100")
+    if any(
+        r["id"] > review_id
+        and r["user"]["login"] == CODEX_BOT
+        and r["commit_id"] == sha
+        and r.get("state") != "PENDING"
+        for r in reviews
+    ):
+        raise Stop("A newer Codex review superseded this review on the same commit.")
     round_ = count_round(comments, reviews, review_id, sha)
 
     set_output("pr_number", pr_number)
@@ -383,8 +391,10 @@ def cmd_finish():
         notice("Claude changed nothing.")
         set_output("changed", "false")
         return
-    patch = run(["git", "format-patch", "--binary", "--stdout", f"{base}..HEAD"])
-    (out / "changes.patch").write_text(patch.stdout)
+    patch = run(
+        ["git", "format-patch", "--binary", "--stdout", f"{base}..HEAD"], text=False
+    )
+    (out / "changes.patch").write_bytes(patch.stdout)
     (out / "base-sha.txt").write_text(base + "\n")
     summary = Path("_task/summary.md")
     if summary.is_file():
@@ -401,7 +411,7 @@ def apply_patch(input_dir, base):
         fail("The patch is empty: Claude changed nothing.")
     git("config", "user.name", "claude[bot]")
     git("config", "user.email", "claude[bot]@users.noreply.github.com")
-    result = run(["git", "am", "--3way", str(patch)], check=False)
+    result = run(["git", "am", "--3way", "--keep-cr", str(patch)], check=False)
     if result.returncode:
         run(["git", "am", "--abort"], check=False)
         fail(f"The patch does not apply: {result.stderr.strip()[-500:]}")

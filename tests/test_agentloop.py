@@ -236,6 +236,23 @@ def test_round_ignores_reviews_without_findings_later_reviews_and_others(fakes):
     assert outputs["round"] == "1"
 
 
+@pytest.mark.parametrize("earlier_rounds", [False, True])
+def test_newer_codex_review_on_same_commit_supersedes_findings(fakes, earlier_rounds):
+    reviews = [review(REVIEW_ID, SHA), review(REVIEW_ID + 1, SHA)]
+    comments = [comment(REVIEW_ID)]
+    if earlier_rounds:
+        reviews[:0] = [review(100, OLDER_SHA), review(200, OLD_SHA)]
+        comments[:0] = [comment(100), comment(200)]
+
+    code, outputs, calls, text = plan(fakes, reviews=reviews, comments=comments)
+
+    assert code == 0, text
+    assert outputs["action"] == "stop"
+    assert "superseded" in text
+    assert writes(calls) == []
+    assert not (fakes.root / "fix-input").exists()
+
+
 def test_findings_after_the_first_page_are_found(fakes):
     people = [comment(50, user="kimyag") for _ in range(120)]
     findings = [comment(REVIEW_ID, body="Rename the view.")]

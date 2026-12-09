@@ -165,6 +165,7 @@ def test_finish_and_publish_pr_carry_the_change_to_github_unchanged(fakes, base)
         {
             "notes/plan.md": "next steps\n",
             "data/sample.bin": bytes(range(256)) * 4,
+            "notes/crlf.txt": b"first\r\nsecond\r\n",
             "_task/summary.md": "Changed x.\n",
         },
     )
@@ -184,7 +185,7 @@ def test_finish_and_publish_pr_carry_the_change_to_github_unchanged(fakes, base)
     code, _, _, text = publish(fakes, out)
 
     assert code == 0, text
-    # Same tree, so every file arrived byte for byte, the binary one included.
+    # The tree comparison covers both the binary file and the CRLF text file.
     assert tree(fakes, fakes.remote, remote_head(fakes)) == tree(fakes, claude, "HEAD")
     binary = "data/sample.bin"
     assert fakes.rev(fakes.remote, f"{BRANCH}:{binary}") == fakes.rev(
