@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Runs in the post job of claude-review.yml, from main. Submits Claude's review with commit_id set to
-# the reviewed commit, then asks Codex to fix it (rounds 1 and 2) or adds needs-human (round 3).
+# the reviewed commit. If it requests changes: in rounds 1 and 2 it asks Codex to fix them when the
+# switch CODEX_AUTOFIX is "true", or posts a notice that the automatic fix is off; in round 3 it adds
+# needs-human.
 #
 # Environment: GH_TOKEN (the job's GITHUB_TOKEN, so the reviewer is github-actions[bot]), AGENT_PAT
-#   (only for the comment to Codex), REPO, PR_NUMBER, HEAD_SHA and ROUND (checked by
-#   gather-review-context.sh, and checked again here).
+#   (only for the comment to Codex), CODEX_AUTOFIX (the repository variable; only "true" turns the
+#   comment to Codex on), REPO, PR_NUMBER, HEAD_SHA and ROUND (checked by gather-review-context.sh,
+#   and checked again here).
 set -euo pipefail
 
 fail() {
@@ -43,10 +46,17 @@ if [ "$current" != "$HEAD_SHA" ]; then
 fi
 
 if [ "$ROUND" -lt 3 ]; then
-  # AGENT_PAT, so the comment comes from the owner's account: Codex may ignore mentions from bots.
-  GH_TOKEN="$AGENT_PAT" gh pr comment "$PR_NUMBER" --repo "$REPO" \
-    --body "@codex fix every item under Blocking in the latest review. Follow AGENTS.md."
-  echo "Asked Codex to fix the blocking items."
+  if [ "${CODEX_AUTOFIX:-}" = true ]; then
+    # AGENT_PAT, so the comment comes from the owner's account: Codex may ignore mentions from bots.
+    GH_TOKEN="$AGENT_PAT" gh pr comment "$PR_NUMBER" --repo "$REPO" \
+      --body "@codex fix every item under Blocking in the latest review. Follow AGENTS.md."
+    echo "Asked Codex to fix the blocking items."
+  else
+    # The job's GITHUB_TOKEN, so the notice comes from github-actions[bot].
+    gh pr comment "$PR_NUMBER" --repo "$REPO" \
+      --body "Automatic Codex fix is off. Fix by hand or with Codex desktop."
+    echo "::notice::CODEX_AUTOFIX is not \"true\", so Codex was not asked. Posted the notice instead."
+  fi
 else
   gh api --method POST "repos/$REPO/issues/$PR_NUMBER/labels" -f 'labels[]=needs-human' > /dev/null
   echo "::notice::Round 3 still requests changes. Added needs-human; the loop stops here."
