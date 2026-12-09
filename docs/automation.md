@@ -95,6 +95,8 @@ Do these once, in this order. The automation needs two secrets and nothing else,
 7. **Protect main.** Add a branch rule for main that requires the CI check `test` to pass before a merge.
 8. **Check the Codex bot.** A Codex review starts `claude-fix.yml`, and the Claude action refuses runs started by a bot unless the bot is listed in `allowed_bots`. The fix job lists `chatgpt-codex-connector[bot]`, the account Codex uses on GitHub.
 9. **Set the fix switch.** Create the repository variable with `gh variable set AUTO_FIX --body true`. Set it to `false` to stop Claude from fixing reviews on its own.
+10. **Keep the default token read-only.** In Settings, Actions, General, under Workflow permissions, choose read-only access and turn off "Allow GitHub Actions to create and approve pull requests". The loop needs neither: each job asks for the permissions it needs, and `AGENT_PAT` opens the pull requests.
+11. **Delete merged branches.** In Settings, General, under Pull Requests, turn on "Automatically delete head branches", or run `gh api --method PATCH repos/<owner>/<repo> -F delete_branch_on_merge=true`. GitHub then deletes each `claude/` branch when its pull request is merged.
 
 ## Day-to-day use
 
@@ -102,5 +104,14 @@ Do these once, in this order. The automation needs two secrets and nothing else,
 - Read Codex's review next to the code before you merge. Codex flags only serious problems (P0 and P1) on GitHub.
 - To stop or start the automatic fixes, run `gh variable set AUTO_FIX --body false` (or `true`). The switch is read when a review arrives.
 - A pull request labeled `needs-human` is yours: fix it and merge it by hand, or close it and start the issue again.
-- To redo an issue, close its pull request and delete its `claude/` branch, then add `implement-ready` again.
+- To redo an issue, close its pull request and delete its `claude/` branch, then add `implement-ready` again. The publish job refuses to reuse a branch that exists.
 - Claude runs count against the Claude subscription, reviews against the ChatGPT plan, and every job uses GitHub Actions minutes.
+
+## What cleans up after itself
+
+- **Labels.** The publish job removes `implement-ready` when it opens the pull request. If a run fails or changes nothing, the report job removes it and comments on the issue. `needs-human` stays until you remove it.
+- **Issues and branches.** Merging a pull request closes its issue ("Closes #n") and deletes its `claude/` branch (setup step 11).
+- **Runner files.** Every job runs on a fresh GitHub runner, which is thrown away with the checkout, the task files and Claude's working files when the job ends.
+- **Artifacts and logs.** The patch and review-pointer artifacts expire after 7 days. Run logs follow the repository's retention setting, 90 days by default.
+
+Two things stay until you remove them: the `claude/` branch of a pull request you close without merging, and the `needs-human` label.
