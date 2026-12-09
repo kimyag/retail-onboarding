@@ -131,7 +131,8 @@ def find_store_gaps(
         "lag(day) OVER (PARTITION BY store ORDER BY day) AS previous_day FROM days) "
         "SELECT store, previous_day + 1 AS gap_start, day - 1 AS gap_end, "
         "day - previous_day - 1 AS gap_days FROM steps "
-        f"WHERE previous_day IS NOT NULL AND day - previous_day - 1 >= {min_gap_days} "
+        "WHERE previous_day IS NOT NULL "
+        f"AND day - previous_day - 1 >= {max(min_gap_days, 1)} "
         "ORDER BY gap_days DESC, store, gap_start"
     )
     stores = connection.execute(

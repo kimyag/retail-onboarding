@@ -92,6 +92,11 @@ def test_find_store_gaps(raw):
     check_core(raw, checks.find_store_gaps("sales", "day", "store", 100), 0)
     check_core(raw, checks.find_store_gaps("clean", "day", "store"), 0)
     assert "error" in checks.find_store_gaps("sales", "day", "store", -1)
+    # a zero threshold must not report consecutive days as a gap
+    zero = checks.find_store_gaps("sales", "day", "store", 0)
+    check_core(raw, zero, 1)
+    assert zero["sample_rows"][0]["gap_days"] == 17
+    check_core(raw, checks.find_store_gaps("clean", "day", "store", 0), 0)
 
 
 def test_check_join_coverage(raw):
