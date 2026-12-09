@@ -218,11 +218,11 @@ retail-onboarding/
     scripts/
       prepare-review-input.sh   # diff, changed files and check results of a PR
       gather-review-context.sh  # checks that input, writes the review context to _review/
-      post-review.sh         # posts the review, asks Codex to fix or adds needs-human
+      post-review.sh         # posts the review, asks Codex to fix (only if CODEX_AUTOFIX is "true") or adds needs-human
     workflows/
       codex-start.yml        # codex-ready label: asks Codex to implement the issue
       review-prepare.yml     # each PR commit: checks on the PR's code, no secrets
-      claude-review.yml      # from main: Claude reviews, Codex fixes in rounds 1 and 2
+      claude-review.yml      # from main: Claude reviews; Codex fixes in rounds 1 and 2 if CODEX_AUTOFIX is "true"
       ci.yml                 # ruff and pytest
   data/
     raw/favorita_sample/  raw/m5_sample/
@@ -274,7 +274,7 @@ When Claude requests changes, the PR goes back to Codex. After three rounds of r
    - review-prepare.yml runs the PR's code with a read-only token and no secrets. It runs uv sync, ruff and pytest, and uploads the diff, the changed files and the check results.
    - claude-review.yml then runs from main and never runs PR code. It checks that input and fetches the linked issue, the earlier reviews and the round number. It then runs the Claude Code GitHub Action (anthropics/claude-code-action) with read-only GitHub permissions and no command tools.
    - Claude follows the review procedure and writes a review and a verdict. A separate job posts the review as the GitHub Actions bot, approve or request changes, on the commit that was reviewed.
-7. Codex fixes: if Claude requests changes in round 1 or 2, the workflow comments on the PR from the owner's account: "@codex fix every item under Blocking in the latest review. Follow AGENTS.md." Codex pushes a fix, and step 6 runs again.
+7. Fix: if Claude requests changes in round 1 or 2, the repository variable CODEX_AUTOFIX decides who fixes them. When it is "true", the workflow comments on the PR from the owner's account: "@codex fix every item under Blocking in the latest review. Follow AGENTS.md." Codex pushes a fix. Otherwise ("false", the default), the workflow posts "Automatic Codex fix is off. Fix by hand or with Codex desktop." and the owner pushes the fix. Either way, step 6 runs again.
 8. Stop or merge: if Claude still requests changes in round 3, the PR gets the label needs-human and the loop stops. When Claude approves and CI passes, the owner reads the PR and the review, then merges.
 
 ### Issue template
