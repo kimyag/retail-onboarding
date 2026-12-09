@@ -54,7 +54,7 @@ Other rules of the loop:
   - `.claude/settings*.json`;
   - every `AGENTS.md` and `CLAUDE.md`, in any folder and in any letter case, plus `AGENTS.override.md` and `CLAUDE.local.md`. Codex and Claude Code also read copies in subfolders, and the override and local files take precedence.
 
-  The check runs twice: in the job that runs Claude, and again in the publish or push job before anything is pushed. Edits, new files, deletions and renames are all refused, including a rename out of a protected path. A refused change fails the run, nothing is pushed, and the issue or pull request gets a comment. When an issue really needs one of these files changed, the owner changes it by hand. Codex also treats any unrequested change under `.github/` as a P1.
+  The check runs twice: in the job that runs Claude, and again in the publish or push job before anything is pushed. Edits, new files, deletions and renames are all refused, including a rename out of a protected path. The check reads file names exactly as stored, so a name with accents or other unusual characters cannot hide a protected path. A refused change fails the run, nothing is pushed, and the issue or pull request gets a comment. When an issue really needs one of these files changed, the owner changes it by hand. Codex also treats any unrequested change under `.github/` as a P1.
 - Issue titles and bodies, review text and Claude's summary reach the scripts only through the GitHub API, environment variables or files, never written into a workflow command. Claude's summary loses its @mentions and closing keywords before it goes into a pull request.
 - If Claude cannot finish a fix, the pull request gets a comment and the label `needs-human`.
 

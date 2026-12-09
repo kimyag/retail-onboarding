@@ -379,6 +379,32 @@ def test_protected_paths_refuses_workflows_settings_and_rule_files():
     ]
 
 
+def test_changed_paths_reads_unusual_names_exactly(fakes, monkeypatch):
+    repo = fakes.root / "repo"
+    fakes.git(fakes.root, "init", "-q", str(repo))
+    # git's default, set here so a personal config cannot hide the quoting.
+    fakes.git(repo, "config", "core.quotePath", "true")
+    (repo / "README.md").write_text("hello\n")
+    fakes.git(repo, "add", "-A")
+    fakes.git(repo, "commit", "-q", "-m", "base")
+    base = fakes.rev(repo)
+    names = [".github/workflows/café.yml", "café/AGENTS.md", "notes/a b.md"]
+    for name in names:
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text("x\n")
+    fakes.git(repo, "add", "-A")
+    fakes.git(repo, "commit", "-q", "-m", "change")
+    monkeypatch.chdir(repo)
+
+    changed = agentloop.changed_paths(base)
+
+    assert sorted(changed) == sorted(names)
+    assert agentloop.protected_paths(changed) == [
+        ".github/workflows/café.yml",
+        "café/AGENTS.md",
+    ]
+
+
 def test_sanitize_removes_mentions_and_closing_keywords():
     text = agentloop.sanitize("Ask @codex to look. Closes #3 and fixes: #4.", 1000)
 

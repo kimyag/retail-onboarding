@@ -156,7 +156,12 @@ def protected_paths(paths):
 
 
 def changed_paths(base):
-    """Every path changed since base. A rename lists both its old and new path."""
+    """Every path changed since base, exactly as stored.
+
+    Without -z, git quotes and escapes names with unusual characters, such as
+    "caf\\303\\251/AGENTS.md", and the protected-path checks would not match them.
+    With -z the names are raw and NUL-separated. A rename lists both of its paths.
+    """
     result = run(
         ["git", "diff", "--name-only", "-z", "--no-renames", f"{base}..HEAD"],
         text=False,
