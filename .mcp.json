@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "retail-onboarding": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "python", "-m", "server.main"]
+    }
+  }
+}
