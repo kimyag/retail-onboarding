@@ -140,11 +140,25 @@ def test_tools_work_through_mcp_calls(raw):
     import asyncio
 
     def call(name, arguments):
-        content = asyncio.run(mcp.call_tool(name, arguments))
-        return json.loads(content[0].text)
+        output = asyncio.run(mcp.call_tool(name, arguments))
+        # FastMCP returns (content blocks, structured result) when it has
+        # structured output, and only the content blocks otherwise.
+        if isinstance(output, tuple):
+            return output[1]
+        return json.loads(output[0].text)
 
     assert call("list_tables", {})["tables"][0]["table"] == "sales"
     assert call("profile_table", {"table": "sales"})["row_count"] == 7
     coverage = call("date_coverage", {"table": "sales", "date_column": "day"})
     assert coverage["first_date"] == "2024-01-01"
     assert call("run_sql", {"sql": "SELECT 1 AS x"})["rows"] == [[1]]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    ["SELECT 1 AS x -- note", "SELECT 1 AS x; -- note", "SELECT 1 AS x;"],
+)
+def test_run_sql_accepts_trailing_comments(raw, sql):
+    result = facts.run_sql(sql)
+    assert result["rows"] == [[1]]
+    assert result["total_rows"] == 1

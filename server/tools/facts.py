@@ -247,11 +247,14 @@ def run_sql(connection, sql: str, limit: int = DEFAULT_ROW_LIMIT) -> dict:
         raise FactError("Only one SQL statement is allowed")
     if statements[0].type != duckdb.StatementType.SELECT:
         raise FactError("Only a single SELECT or WITH statement is allowed")
-    query = sql.strip().rstrip(";").rstrip()
-    total = connection.execute(f"SELECT count(*) FROM ({query}) AS q").fetchone()[0]
-    cursor = connection.execute(query)
+    # The statement runs as written, so trailing comments and semicolons are
+    # fine. The rows past the limit are counted in chunks, not kept.
+    cursor = connection.execute(sql)
     names = [column[0] for column in cursor.description]
     rows = cursor.fetchmany(limit)
+    total = len(rows)
+    while chunk := cursor.fetchmany(1000):
+        total += len(chunk)
     return {
         "columns": names,
         "rows": [_json(list(row)) for row in rows],
