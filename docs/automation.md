@@ -27,8 +27,8 @@ Only `implement-ready` starts the automation. Milestones and the other labels ar
 ## How the loop works
 
 1. **Start.** The owner adds the label `implement-ready` to an issue. That starts `claude-implement.yml`.
-2. **Implement.** The job `implement` checks out main and runs uv sync. Claude then reads the issue from a file, `_task/issue.md`, written from environment variables, and treats it as data. Claude follows AGENTS.md, writes the change and its tests, runs ruff and pytest, and commits. Its tools are Read, Glob, Grep, Edit and Write, plus Bash only for `uv sync`, `uv lock`, `uv add`, `uv remove`, `uv run ruff`, `uv run pytest`, and `git status`, `git diff`, `git add` and `git commit`. The job has a read-only token, so it cannot push. After Claude, the workflow itself commits anything Claude left, runs `uv lock`, ruff and pytest, refuses any change to the protected paths (see below), and saves the commits as a patch.
-3. **Publish.** The job `publish` applies the patch to the same commit of main and checks the paths again. It then pushes the branch `claude/issue-<n>-<short-title>`, opens a pull request with "Closes #n", the check results and Claude's summary, and comments "@codex review". It also removes `implement-ready`. All of this uses `AGENT_PAT`, so it comes from the owner's account: CI starts, and Codex reviews. If any of it fails, the issue gets a comment with a link to the run.
+2. **Implement.** The job `implement` checks out main and runs uv sync. Claude then reads the issue from a file, `_task/issue.md`, written from environment variables, and treats it as data. Claude follows AGENTS.md, writes the change and its tests, runs ruff and pytest, deletes its scratch files, and commits the files that belong to the change. Its tools are Read, Glob, Grep, Edit and Write, plus Bash only for `uv sync`, `uv lock`, `uv add`, `uv remove`, `uv run ruff`, `uv run pytest`, `rm`, and `git status`, `git diff`, `git add` and `git commit`. The job has a read-only token, so it cannot push. After Claude, the workflow itself drops everything Claude did not commit (uncommitted changes and untracked files; ignored files such as `_task/` stay), so only Claude's own commits are published. It then runs `uv lock` and commits `uv.lock` if that changed it, runs ruff and pytest, refuses any change to the protected paths (see below), and saves the commits as a patch.
+3. **Publish.** The job `publish` applies the patch to the same commit of main and checks the paths again. It then pushes the branch `claude/issue-<n>-<short-title>`, opens a pull request with "Closes #n", the check results, Claude's summary and, if the workflow dropped any files, their names under "Dropped files", and comments "@codex review". It also removes `implement-ready`. All of this uses `AGENT_PAT`, so it comes from the owner's account: CI starts, and Codex reviews. If any of it fails, the issue gets a comment with a link to the run.
 4. **Review.** Codex reviews the pull request against the "Review guidelines" in AGENTS.md. If it finds nothing, it says so in a comment. If it finds problems, it submits a review with inline findings.
 5. **Fix.** A Codex review with inline findings starts two workflows:
    - `review-detect.yml` runs on every submitted review, with no secrets and a read-only token. If the reviewer is `chatgpt-codex-connector[bot]` and the review has inline findings, it saves the PR number, the review id and the reviewed commit as an artifact.
@@ -36,7 +36,7 @@ Only `implement-ready` starts the automation. Milestones and the other labels ar
      - the review exists, is by Codex and is on that commit;
      - the pull request is open, is not a draft, comes from this repository, is on a `claude/` branch, and has no `needs-human` label;
      - its head is still the reviewed commit. If the head moved, it stops, because a newer review is coming.
-   - In rounds 1 and 2, if the repository variable `AUTO_FIX` is `true`, Claude fixes the findings with the same tools and limits as in step 2. A separate job then checks the head again, pushes the fix with `AGENT_PAT` and comments "@codex review". Codex reviews again, and step 5 repeats.
+   - In rounds 1 and 2, if the repository variable `AUTO_FIX` is `true`, Claude fixes the findings with the same tools and limits as in step 2. A separate job then checks the head again, pushes the fix with `AGENT_PAT` and comments "@codex review". If the workflow dropped files from the fix, that job adds their names under "Dropped files" in the pull request body. Codex reviews again, and step 5 repeats.
    - In round 3, the pull request gets the label `needs-human` and the loop stops.
 6. **Merge.** When Codex finds nothing and CI passes, the owner reads the pull request and merges it. Nothing merges on its own.
 
@@ -76,7 +76,7 @@ The jobs are split by what they may do. The jobs that run Claude hold the Claude
 | `.github/workflows/ci.yml` | Runs ruff and pytest |
 | `.github/scripts/agentloop.py` | The steps of the loop: detect, plan-fix, finish, publish-pr and push-fix |
 | `tests/test_agentloop.py` | Tests the loop's decisions against a fake `gh`: findings or none, round counting, findings and reviews past the first page of 100, a moved head, forged pointers, which pull requests are skipped, and the protected paths |
-| `tests/test_agentloop_publish.py` | Runs `finish`, `publish-pr` and `push-fix` in temporary git repositories, with a bare repository standing in for GitHub: the patch round trip, refused protected paths (edit, add, delete, rename), an existing branch, and a moved head or branch before a push |
+| `tests/test_agentloop_publish.py` | Runs `finish`, `publish-pr` and `push-fix` in temporary git repositories, with a bare repository standing in for GitHub: the patch round trip, dropped leftover files and how they are listed, refused protected paths (edit, add, delete, rename), an existing branch, and a moved head or branch before a push |
 | `tests/conftest.py` | The fake `gh` (pages of 100 items) and fake `uv` the tests above use |
 | `.github/ISSUE_TEMPLATE/task.md` | The Task issue template |
 | `AGENTS.md` | Commands, rules for Claude, and the review guidelines for Codex |
@@ -104,6 +104,7 @@ Do these once, in this order. The automation needs two secrets and nothing else,
 - Read Codex's review next to the code before you merge. Codex flags only serious problems (P0 and P1) on GitHub.
 - To stop or start the automatic fixes, run `gh variable set AUTO_FIX --body false` (or `true`). The switch is read when a review arrives.
 - A pull request labeled `needs-human` is yours: fix it and merge it by hand, or close it and start the issue again.
+- If a pull request lists "Dropped files", check that none of them belonged to the change. A file Claude forgot to commit is not in the pull request.
 - To redo an issue, close its pull request and delete its `claude/` branch, then add `implement-ready` again. The publish job refuses to reuse a branch that exists.
 - Claude runs count against the Claude subscription, reviews against the ChatGPT plan, and every job uses GitHub Actions minutes.
 

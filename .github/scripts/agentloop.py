@@ -5,7 +5,8 @@ See docs/automation.md.
 
   detect      review-detect.yml: does a Codex review have inline findings?
   plan-fix    claude-fix.yml: check the review against GitHub, count the round, decide.
-  finish      after Claude, in a job without push rights: commit, check, write a patch.
+  finish      after Claude, in a job without push rights: drop what Claude did not
+              commit, check, write a patch.
   publish-pr  claude-implement.yml: apply the patch, push a new branch, open the PR.
   push-fix    claude-fix.yml: apply the patch on the PR's branch and push it.
 
@@ -25,6 +26,13 @@ CODEX_BOT = "chatgpt-codex-connector[bot]"
 BRANCH_PREFIX = "claude/"
 LAST_FIX_ROUND = 2  # rounds 1 and 2 are fixed; round 3 stops the loop
 CHECK_TIMEOUT = 900
+TASK_DIR = "_task"  # the task files and Claude's summary; never committed or dropped
+MAX_DROPPED = 50  # dropped files listed in a pull request body
+DROPPED_HEADING = "## Dropped files"
+DROPPED_INTRO = (
+    "The workflow publishes only Claude's commits. It dropped these files,"
+    " which Claude left uncommitted or untracked:"
+)
 # The agents' rule files, refused in any folder: Codex and Claude Code also read
 # copies in subfolders, and the override and local variants take precedence.
 RULE_FILES = {"agents.md", "agents.override.md", "claude.md", "claude.local.md"}
@@ -180,6 +188,15 @@ def sanitize(text, limit):
 
 def strip_html_comments(text):
     return re.sub(r"<!--.*?-->", "", text or "", flags=re.DOTALL).strip()
+
+
+def one_line(name):
+    """A file name on one line, for logs and files: line breaks escaped.
+
+    Claude chooses the names. A raw line break could start a workflow command
+    such as ::error:: in the log, or split one name into two in dropped.txt.
+    """
+    return name.replace("\r", "\\r").replace("\n", "\\n")
 
 
 # detect
@@ -357,6 +374,26 @@ def cmd_plan_fix():
 # finish
 
 
+def drop_leftovers():
+    """Throw away everything Claude did not commit; return those paths.
+
+    Only Claude's own commits are published: uncommitted changes, staged or not,
+    and untracked files are dropped. Files git ignores, such as .venv/, stay.
+    _task/ stays even if one of Claude's commits stopped ignoring it.
+    """
+    tracked = run(
+        ["git", "diff", "--name-only", "-z", "--no-renames", "HEAD"], text=False
+    )
+    git("reset", "-q", "--hard", "HEAD")
+    keep = f"/{TASK_DIR}/"
+    untracked = run(
+        ["git", "ls-files", "-z", "--others", "--exclude-standard", "--exclude", keep],
+        text=False,
+    )
+    git("clean", "-q", "-f", "-d", "-e", keep)
+    return sorted(set(os.fsdecode(tracked.stdout + untracked.stdout).split("\0")[:-1]))
+
+
 def cmd_finish():
     base = require(SHA_RE, env("BASE_SHA"), "BASE_SHA")
     out = Path(env("OUT_DIR"))
@@ -364,10 +401,20 @@ def cmd_finish():
     if not git("config", "user.email", check=False):
         git("config", "user.name", "claude[bot]")
         git("config", "user.email", "claude[bot]@users.noreply.github.com")
+    summary = Path(TASK_DIR) / "summary.md"
+    summary_text = ""
+    if summary.is_file():
+        summary_text = summary.read_text(errors="replace")[:4000]
 
-    git("add", "-A")
-    if run(["git", "diff", "--cached", "--quiet"], check=False).returncode:
-        git("commit", "-q", "-m", env("COMMIT_MESSAGE"))
+    dropped = [one_line(name) for name in drop_leftovers()]
+    # Always written, so a file Claude placed in OUT_DIR cannot stand in for it.
+    (out / "dropped.txt").write_text("".join(f"{name}\n" for name in dropped))
+    if dropped:
+        more = f" and {len(dropped) - 20} more" if len(dropped) > 20 else ""
+        notice(
+            f"Dropped {len(dropped)} files Claude did not commit: "
+            f"{', '.join(dropped[:20])}{more}."
+        )
 
     results = [("uv lock", *run_check(["uv", "lock"]))]
     if results[0][1] == 0 and git("status", "--porcelain", "uv.lock"):
@@ -396,9 +443,8 @@ def cmd_finish():
     )
     (out / "changes.patch").write_bytes(patch.stdout)
     (out / "base-sha.txt").write_text(base + "\n")
-    summary = Path("_task/summary.md")
-    if summary.is_file():
-        (out / "summary.md").write_text(summary.read_text(errors="replace")[:4000])
+    if summary_text:
+        (out / "summary.md").write_text(summary_text)
     set_output("changed", "true")
 
 
@@ -420,6 +466,21 @@ def apply_patch(input_dir, base):
     if refused:
         fail(f"Refused: the change touches {', '.join(refused)}.")
     return changed
+
+
+def dropped_list(input_dir):
+    """The files finish dropped, as Markdown bullets safe for a PR body, or ""."""
+    path = input_dir / "dropped.txt"
+    if not path.is_file():
+        return ""
+    names = [name for name in path.read_text(errors="replace").splitlines() if name]
+    lines = [
+        f"- `{sanitize(name.replace('`', chr(39)), 300)}`"
+        for name in names[:MAX_DROPPED]
+    ]
+    if len(names) > MAX_DROPPED:
+        lines.append(f"- and {len(names) - MAX_DROPPED} more")
+    return "\n".join(lines)
 
 
 def remote_git(repo, command, *args, check=True):
@@ -478,6 +539,9 @@ def cmd_publish_pr():
             f"Files changed: {len(changed)}. Run: {env('RUN_URL')}",
         ]
     )
+    dropped = dropped_list(input_dir)
+    if dropped:
+        body += f"\n\n{DROPPED_HEADING}\n\n{DROPPED_INTRO}\n\n{dropped}\n"
     url = run(
         [
             "gh", "pr", "create", "--repo", repo, "--base", "main",
@@ -503,7 +567,8 @@ def cmd_push_fix():
     input_dir = Path(env("INPUT_DIR"))
     if read_small(input_dir / "base-sha.txt") != head:
         fail("The patch was not made on the reviewed commit.")
-    current = gh_json("api", f"repos/{repo}/pulls/{pr}")["head"]["sha"]
+    pull = gh_json("api", f"repos/{repo}/pulls/{pr}")
+    current = pull["head"]["sha"]
     if current != head:
         notice(f"The head moved to {current}. Nothing is pushed.")
         return
@@ -514,8 +579,33 @@ def cmd_push_fix():
     git("checkout", "-q", "-B", branch, head)
     apply_patch(input_dir, head)
     push(repo, branch)
-    print(f"Pushed {git('rev-parse', '--short', 'HEAD')} to {branch}.")
+    short = git("rev-parse", "--short", "HEAD")
+    print(f"Pushed {short} to {branch}.")
     run(["gh", "pr", "comment", pr, "--repo", repo, "--body", "@codex review"])
+    dropped = dropped_list(input_dir)
+    if dropped:
+        add_dropped_to_body(repo, pr, pull.get("body") or "", short, dropped)
+
+
+def add_dropped_to_body(repo, pr, body, commit, dropped):
+    """List a fix's dropped files under "Dropped files" in the PR body.
+
+    This runs after the fix is pushed and Codex is asked to review, so a failure
+    here leaves a warning and does not stop the loop.
+    """
+    if DROPPED_HEADING not in body:
+        body = f"{body.rstrip()}\n\n{DROPPED_HEADING}\n\n{DROPPED_INTRO}\n"
+    body = f"{body.rstrip()}\n\nFix `{commit}`:\n\n{dropped}\n"
+    result = run(
+        ["gh", "api", "--method", "PATCH", f"repos/{repo}/pulls/{pr}", "--input", "-"],
+        check=False,
+        input_text=json.dumps({"body": body}),
+    )
+    if result.returncode:
+        print(
+            "::warning::Could not list the dropped files in the pull request body: "
+            f"{result.stderr.strip()[-300:]}"
+        )
 
 
 COMMANDS = {

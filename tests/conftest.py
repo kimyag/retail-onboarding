@@ -19,7 +19,9 @@ PR_URL = "https://github.com/owner/repo/pull/7"
 
 # gh: answers `gh api` from canned data and records every call. Lists come back in
 # pages of 100, like GitHub's, one JSON array per page; without --paginate, only the
-# first page. `gh pr create` saves the body it reads and prints PR_URL.
+# first page. `gh pr create` saves the body it reads and prints PR_URL. `gh api
+# --input -` saves what it reads. A POST or PATCH without canned data succeeds; the
+# call named in FAKE_GH_FAIL, such as "PATCH repos/owner/repo/pulls/7", fails.
 FAKE_GH = f"""\
 import json
 import os
@@ -29,6 +31,9 @@ args = sys.argv[1:]
 if args[:1] == ["api"]:
     method = args[args.index("--method") + 1] if "--method" in args else "GET"
     path = next((a for a in args if a.startswith("repos/")), "")
+    if "--input" in args:
+        with open(os.environ["FAKE_GH_INPUT"], "w") as handle:
+            handle.write(sys.stdin.read())
 else:
     method, path = "CLI", ""
 with open(os.environ["FAKE_GH_LOG"], "a") as log:
@@ -43,8 +48,10 @@ if method == "CLI":
 with open(os.environ["FAKE_GH_DATA"]) as handle:
     data = json.load(handle)
 key = f"{{method}} {{path}}"
+if key == os.environ.get("FAKE_GH_FAIL"):
+    sys.exit("gh: Server Error (HTTP 500)")
 if key not in data:
-    if method == "POST":
+    if method in ("POST", "PATCH"):
         print("{{}}")
         sys.exit(0)
     sys.exit("gh: Not Found (HTTP 404)")
@@ -115,6 +122,7 @@ class Fakes:
             "FAKE_GH_DATA": str(root / "gh-data.json"),
             "FAKE_GH_LOG": str(root / "gh-calls.jsonl"),
             "FAKE_GH_BODY": str(root / "pr-body.md"),
+            "FAKE_GH_INPUT": str(root / "gh-input.json"),
             "FAKE_UV_LOG": str(root / "uv-calls.txt"),
             "GITHUB_OUTPUT": str(root / "github-output.txt"),
             "REPO": REPO,
@@ -141,9 +149,14 @@ class Fakes:
         if data is not None:
             self.data = data
         (self.root / "gh-data.json").write_text(json.dumps(self.data))
-        for name in ("gh-calls.jsonl", "uv-calls.txt", "github-output.txt"):
+        for name in (
+            "gh-calls.jsonl",
+            "uv-calls.txt",
+            "github-output.txt",
+            "pr-body.md",
+            "gh-input.json",
+        ):
             (self.root / name).unlink(missing_ok=True)
-        (self.root / "pr-body.md").unlink(missing_ok=True)
         result = subprocess.run(
             [sys.executable, str(SCRIPT), command],
             cwd=cwd or self.root,
@@ -169,6 +182,12 @@ class Fakes:
         """The body of the last `gh pr create`, or None."""
         path = self.root / "pr-body.md"
         return path.read_text() if path.exists() else None
+
+    @property
+    def input(self):
+        """What the last `gh api --input -` read, parsed as JSON, or None."""
+        path = self.root / "gh-input.json"
+        return json.loads(path.read_text()) if path.exists() else None
 
     @property
     def uv_calls(self):
