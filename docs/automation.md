@@ -75,7 +75,9 @@ The jobs are split by what they may do. The jobs that run Claude hold the Claude
 | `.github/workflows/claude-fix.yml` | Checks the review, counts the round, has Claude fix the findings, pushes the fix and asks Codex to review again |
 | `.github/workflows/ci.yml` | Runs ruff and pytest |
 | `.github/scripts/agentloop.py` | The steps of the loop: detect, plan-fix, finish, publish-pr and push-fix |
-| `tests/test_agentloop.py` | Tests the loop's decisions against a fake `gh`: findings or none, round counting, a moved head, forged pointers, which pull requests are skipped, and that patches touching the protected paths are refused |
+| `tests/test_agentloop.py` | Tests the loop's decisions against a fake `gh`: findings or none, round counting, findings and reviews past the first page of 100, a moved head, forged pointers, which pull requests are skipped, and the protected paths |
+| `tests/test_agentloop_publish.py` | Runs `finish`, `publish-pr` and `push-fix` in temporary git repositories, with a bare repository standing in for GitHub: the patch round trip, refused protected paths (edit, add, delete, rename), an existing branch, and a moved head or branch before a push |
+| `tests/conftest.py` | The fake `gh` (pages of 100 items) and fake `uv` the tests above use |
 | `.github/ISSUE_TEMPLATE/task.md` | The Task issue template |
 | `AGENTS.md` | Commands, rules for Claude, and the review guidelines for Codex |
 | `CLAUDE.md` | Pointers for Claude |

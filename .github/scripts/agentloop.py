@@ -96,6 +96,26 @@ def gh_json(*args):
     return json.loads(run(["gh", *args]).stdout or "null")
 
 
+def gh_list(path):
+    """Every item of a GitHub list endpoint, from all of its pages.
+
+    Depending on its version, gh --paginate prints the pages either merged into one
+    JSON array or as one array per page. Both are read here.
+    """
+    output = run(["gh", "api", "--paginate", path]).stdout
+    decoder = json.JSONDecoder()
+    items, index = [], 0
+    while True:
+        while index < len(output) and output[index].isspace():
+            index += 1
+        if index == len(output):
+            return items
+        page, index = decoder.raw_decode(output, index)
+        if not isinstance(page, list):
+            fail(f"gh api {path} did not return a list.")
+        items.extend(page)
+
+
 def git(*args, check=True):
     return run(["git", *args], check=check).stdout.strip()
 
@@ -165,10 +185,10 @@ def cmd_detect():
     pr = require(NUMBER_RE, env("PR_NUMBER"), "PR_NUMBER")
     review_id = require(NUMBER_RE, env("REVIEW_ID"), "REVIEW_ID")
     sha = require(SHA_RE, env("REVIEWED_SHA"), "REVIEWED_SHA")
-    comments = gh_json(
-        "api", f"repos/{repo}/pulls/{pr}/reviews/{review_id}/comments?per_page=100"
+    comments = gh_list(
+        f"repos/{repo}/pulls/{pr}/reviews/{review_id}/comments?per_page=100"
     )
-    findings = len(comments or [])
+    findings = len(comments)
     set_output("findings", findings)
     if not findings:
         notice("The Codex review has no inline findings. Nothing to fix.")
@@ -267,7 +287,9 @@ def plan_fix():
     if pr["head"]["sha"] != sha:
         raise Stop(f"The head moved to {pr['head']['sha']}: a newer review is coming.")
 
-    comments = gh_json("api", f"repos/{repo}/pulls/{pr_number}/comments?per_page=100")
+    # All pages of both lists: a long review history must not hide the latest
+    # findings or earlier rounds.
+    comments = gh_list(f"repos/{repo}/pulls/{pr_number}/comments?per_page=100")
     findings = [
         c
         for c in comments
@@ -276,7 +298,7 @@ def plan_fix():
     ]
     if not findings:
         raise Stop("The Codex review has no inline findings.")
-    reviews = gh_json("api", f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100")
+    reviews = gh_list(f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100")
     round_ = count_round(comments, reviews, review_id, sha)
 
     set_output("pr_number", pr_number)

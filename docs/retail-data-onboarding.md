@@ -228,7 +228,7 @@ retail-onboarding/
   eval/
     run_eval.py  keys/
   tests/
-    test_checks.py  test_actions.py  test_agentloop.py
+    test_checks.py  test_actions.py  test_agentloop.py  test_agentloop_publish.py
   runs/
 ```
 
