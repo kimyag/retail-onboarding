@@ -208,6 +208,8 @@ def main(argv=None):
         sys.exit(f"error: not found in {args.input}: {', '.join(missing)}")
     if args.out.resolve() == args.input.resolve():
         sys.exit("error: --out must not be the input folder")
+    if args.key.resolve().is_relative_to(args.input.resolve()):
+        sys.exit("error: --key must not be inside the input folder")
     key = plant(args.input, args.out, args.seed)
     args.key.parent.mkdir(parents=True, exist_ok=True)
     args.key.write_text(json.dumps(key, indent=2, sort_keys=True) + "\n")

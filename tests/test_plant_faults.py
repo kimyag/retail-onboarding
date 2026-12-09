@@ -158,3 +158,20 @@ def test_input_is_not_changed(sample, tmp_path):
 def test_refuses_input_as_output(sample, tmp_path):
     with pytest.raises(SystemExit):
         plant_faults.main(["--input", str(sample), "--out", str(sample)])
+
+
+def test_refuses_key_inside_input(sample, tmp_path):
+    before = (sample / "train.csv").read_bytes()
+    with pytest.raises(SystemExit):
+        plant_faults.main(
+            [
+                "--input",
+                str(sample),
+                "--out",
+                str(tmp_path / "out"),
+                "--key",
+                str(sample / "train.csv"),
+            ]
+        )
+    assert (sample / "train.csv").read_bytes() == before
+    assert not (tmp_path / "out").exists()
