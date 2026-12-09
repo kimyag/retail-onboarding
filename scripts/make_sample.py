@@ -1,5 +1,8 @@
 """Turn the downloaded Favorita or M5 files into a small sample.
 
+The Favorita default is five stores and the window 2014-01-01 to 2016-06-30, which
+holds the real problems of the data. The M5 default is two stores from two states.
+
 The sample keeps the original files and columns and applies no cleaning: the
 left-out zero-sale rows, negative sales, empty promo values and missing dates stay.
 The files are read with DuckDB, as text, so values are copied unchanged and the big
@@ -18,8 +21,8 @@ from pathlib import Path
 import duckdb
 
 FAVORITA_STORES = 5
-FAVORITA_START = "2016-01-01"
-FAVORITA_END = "2016-12-31"
+FAVORITA_START = "2014-01-01"
+FAVORITA_END = "2016-06-30"
 M5_STORES = 2
 M5_ITEMS = 300
 M5_SEED = 0
@@ -95,13 +98,19 @@ def sample_favorita(con, source, out, stores, start, end):
     return FAVORITA_FILES
 
 
+def pick_m5_stores(con, sales):
+    """The first store (by store_id) of each of the first two states (by state_id)."""
+    rows = con.execute(
+        f"SELECT state_id, min(store_id) FROM {sales} GROUP BY state_id"
+        " ORDER BY state_id"
+    ).fetchall()
+    return [row[1] for row in rows[:M5_STORES]]
+
+
 def sample_m5(con, source, out, stores, items):
     sales = read(source / "sales_train_evaluation.csv")
     if not stores:
-        rows = con.execute(
-            f"SELECT DISTINCT store_id FROM {sales} ORDER BY store_id"
-        ).fetchall()
-        stores = [row[0] for row in rows[:M5_STORES]]
+        stores = pick_m5_stores(con, sales)
     stores = [str(s) for s in stores]
     in_stores = f"store_id IN ({in_list(stores)})"
     rows = con.execute(
@@ -143,10 +152,19 @@ def main(argv=None):
         "--stores",
         nargs="+",
         help="store ids (Favorita: numbers, M5: names like CA_1); "
-        f"default: {FAVORITA_STORES} for Favorita, {M5_STORES} for M5",
+        f"default: {FAVORITA_STORES} for Favorita, "
+        f"{M5_STORES} in different states for M5",
     )
-    parser.add_argument("--start", default=FAVORITA_START, help="Favorita only")
-    parser.add_argument("--end", default=FAVORITA_END, help="Favorita only")
+    parser.add_argument(
+        "--start",
+        default=FAVORITA_START,
+        help="Favorita only: first date (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--end",
+        default=FAVORITA_END,
+        help="Favorita only: last date (default: %(default)s)",
+    )
     parser.add_argument(
         "--items", type=int, default=M5_ITEMS, help="M5 only: how many items"
     )

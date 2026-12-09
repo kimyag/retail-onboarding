@@ -66,6 +66,7 @@ def m5(tmp_path):
         "a_CA_1,a,D,C,CA_1,CA,0,-1\n"
         "b_CA_1,b,D,C,CA_1,CA,1,2\n"
         "a_CA_2,a,D,C,CA_2,CA,3,4\n"
+        "c_CA_3,c,D,C,CA_3,CA,8,9\n"
         "b_TX_1,b,D,C,TX_1,TX,5,6\n",
     )
     write(
@@ -189,10 +190,45 @@ def test_m5_defaults_are_seeded_and_item_count_applies(m5, tmp_path):
         outs.append(out)
     for name in make_sample.M5_FILES:
         assert (outs[0] / name).read_bytes() == (outs[1] / name).read_bytes()
-    # Default two stores (CA_1, CA_2), one item.
+    # Default two stores (CA_1, TX_1), one item.
     rows = lines(outs[0], "sales_train_evaluation.csv")[1:]
     assert len({r.split(",")[1] for r in rows}) == 1
-    assert {r.split(",")[4] for r in rows} <= {"CA_1", "CA_2"}
+    assert {r.split(",")[4] for r in rows} <= {"CA_1", "TX_1"}
+
+
+def test_favorita_default_window(favorita, tmp_path):
+    with (favorita / "train.csv").open("a") as f:
+        f.write("6,2014-01-01,1,100,1,\n7,2016-06-30,1,100,1,\n")
+        f.write("8,2013-12-31,1,100,1,\n9,2016-07-01,1,100,1,\n")
+    out = tmp_path / "out"
+    make_sample.main(
+        ["--source", str(favorita), "--dataset", "favorita", "--out", str(out)]
+    )
+    dates = {r.split(",")[1] for r in lines(out, "train.csv")[1:]}
+    assert {"2014-01-01", "2016-06-30"} <= dates
+    assert not dates & {"2013-12-31", "2016-07-01"}
+
+
+def test_m5_default_stores_from_two_states(m5, tmp_path):
+    outs = []
+    for name in ("one", "two"):
+        out = tmp_path / name
+        make_sample.main(
+            ["--source", str(m5), "--dataset", "m5", "--out", str(out)]
+        )
+        outs.append(out)
+    rows = [lines(o, "sales_train_evaluation.csv")[1:] for o in outs]
+    assert rows[0] == rows[1]
+    assert {r.split(",")[4] for r in rows[0]} == {"CA_1", "TX_1"}
+
+
+def test_m5_stores_override_default(m5, tmp_path):
+    out = tmp_path / "out"
+    make_sample.main(
+        ["--source", str(m5), "--dataset", "m5", "--out", str(out), "--stores", "CA_3"]
+    )
+    rows = lines(out, "sales_train_evaluation.csv")[1:]
+    assert {r.split(",")[4] for r in rows} == {"CA_3"}
 
 
 def test_missing_source_file_fails(tmp_path):
