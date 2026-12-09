@@ -25,6 +25,9 @@ CODEX_BOT = "chatgpt-codex-connector[bot]"
 BRANCH_PREFIX = "claude/"
 LAST_FIX_ROUND = 2  # rounds 1 and 2 are fixed; round 3 stops the loop
 CHECK_TIMEOUT = 900
+# The agents' rule files, refused in any folder: Codex and Claude Code also read
+# copies in subfolders, and the override and local variants take precedence.
+RULE_FILES = {"agents.md", "agents.override.md", "claude.md", "claude.local.md"}
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 NUMBER_RE = re.compile(r"^[0-9]{1,10}$")
 BRANCH_RE = re.compile(r"^claude/[A-Za-z0-9._/-]{1,200}$")
@@ -120,13 +123,14 @@ def branch_name(number, title):
 
 
 def protected_paths(paths):
-    """Paths the agents may never change: workflows, and Claude Code settings."""
+    """Paths the agents may never change: workflows, Claude settings, rule files."""
     return [
         path
         for path in paths
         if path == ".github"
         or path.startswith(".github/")
         or path.startswith(".claude/settings")
+        or path.rsplit("/", 1)[-1].lower() in RULE_FILES
     ]
 
 

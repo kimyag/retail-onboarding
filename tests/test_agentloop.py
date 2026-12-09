@@ -376,48 +376,136 @@ def test_branch_name_is_short_and_safe():
     assert agentloop.branch_name(4, "!!!") == "claude/issue-4-change"
 
 
-def test_protected_paths_refuses_workflows_and_claude_settings():
+def test_protected_paths_refuses_workflows_settings_and_rule_files():
     paths = [
         ".github/workflows/ci.yml",
         ".claude/settings.json",
         ".claude/settings.local.json",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "server/AGENTS.md",
+        "docs/claude.md",
+        "AGENTS.override.md",
+        "CLAUDE.local.md",
         ".claude/skills/retail-data-onboarding/SKILL.md",
         ".mcp.json",
         "server/github.py",
         "docs/.github-notes.md",
+        "docs/agents-notes.md",
+        "CLAUDE.md.bak",
     ]
 
     assert agentloop.protected_paths(paths) == [
         ".github/workflows/ci.yml",
         ".claude/settings.json",
         ".claude/settings.local.json",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "server/AGENTS.md",
+        "docs/claude.md",
+        "AGENTS.override.md",
+        "CLAUDE.local.md",
     ]
 
 
-def test_moving_a_workflow_out_of_github_is_refused(tmp_path, monkeypatch):
+# apply_patch: the check the publish and push jobs run before they push
+
+
+def git_run(*args):
+    subprocess.run(["git", *args], check=True, capture_output=True)
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    """A git repository whose base commit has the rule files, a workflow and code."""
     for name in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{name}_NAME", "tester")
         monkeypatch.setenv(f"GIT_{name}_EMAIL", "tester@example.invalid")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    git_run("init", "-q")
+    for path in ("AGENTS.md", "CLAUDE.md", ".github/workflows/ci.yml", "server/db.py"):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text("base\n")
+    git_run("add", "-A")
+    git_run("commit", "-q", "-m", "base")
+    return root
 
-    def git(*args):
-        subprocess.run(["git", *args], check=True, capture_output=True)
 
-    git("init", "-q")
-    workflow = tmp_path / ".github" / "workflows" / "ci.yml"
-    workflow.parent.mkdir(parents=True)
-    workflow.write_text("name: CI\n")
-    git("add", "-A")
-    git("commit", "-q", "-m", "base")
+def make_patch(repo, change):
+    """Commit a change, save it as a patch, and go back to the base commit."""
     base = agentloop.git("rev-parse", "HEAD")
-    (tmp_path / "old").mkdir()
-    git("mv", ".github/workflows/ci.yml", "old/ci.yml")
-    git("commit", "-q", "-m", "move")
+    change()
+    git_run("add", "-A")
+    git_run("commit", "-q", "-m", "change")
+    patch = agentloop.run(["git", "format-patch", "--stdout", f"{base}..HEAD"])
+    input_dir = repo.parent / "input"
+    input_dir.mkdir()
+    (input_dir / "changes.patch").write_text(patch.stdout)
+    git_run("reset", "-q", "--hard", base)
+    return input_dir, base
 
-    assert agentloop.protected_paths(agentloop.changed_paths(base)) == [
-        ".github/workflows/ci.yml"
-    ]
+
+def write(path):
+    def change():
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text("changed\n")
+
+    return change
+
+
+def move(source, target):
+    def change():
+        Path(target).parent.mkdir(parents=True, exist_ok=True)
+        git_run("mv", source, target)
+
+    return change
+
+
+def delete(path):
+    return lambda: git_run("rm", "-q", path)
+
+
+@pytest.mark.parametrize(
+    "change, refused",
+    [
+        (write("AGENTS.md"), "AGENTS.md"),
+        (write("CLAUDE.md"), "CLAUDE.md"),
+        (delete("AGENTS.md"), "AGENTS.md"),
+        (move("CLAUDE.md", "docs/old-notes.md"), "CLAUDE.md"),
+        (write("server/AGENTS.md"), "server/AGENTS.md"),
+        (write("CLAUDE.local.md"), "CLAUDE.local.md"),
+        (write(".github/workflows/ci.yml"), ".github/workflows/ci.yml"),
+        (move(".github/workflows/ci.yml", "old/ci.yml"), ".github/workflows/ci.yml"),
+    ],
+    ids=[
+        "edit-agents-md",
+        "edit-claude-md",
+        "delete-agents-md",
+        "move-claude-md-away",
+        "add-nested-agents-md",
+        "add-claude-local-md",
+        "edit-workflow",
+        "move-workflow-out-of-github",
+    ],
+)
+def test_patch_touching_protected_files_is_refused(repo, capsys, change, refused):
+    input_dir, base = make_patch(repo, change)
+
+    with pytest.raises(SystemExit) as stopped:
+        agentloop.apply_patch(input_dir, base)
+
+    assert stopped.value.code == 1
+    assert f"::error::Refused: the change touches {refused}." in capsys.readouterr().out
+
+
+def test_patch_touching_only_code_applies(repo):
+    input_dir, base = make_patch(repo, write("server/db.py"))
+
+    assert agentloop.apply_patch(input_dir, base) == ["server/db.py"]
+    assert (repo / "server" / "db.py").read_text() == "changed\n"
 
 
 def test_sanitize_removes_mentions_and_closing_keywords():

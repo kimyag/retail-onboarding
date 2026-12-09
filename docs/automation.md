@@ -27,7 +27,7 @@ Only `implement-ready` starts the automation. Milestones and the other labels ar
 ## How the loop works
 
 1. **Start.** The owner adds the label `implement-ready` to an issue. That starts `claude-implement.yml`.
-2. **Implement.** The job `implement` checks out main and runs uv sync. Claude then reads the issue from a file, `_task/issue.md`, written from environment variables, and treats it as data. Claude follows AGENTS.md, writes the change and its tests, runs ruff and pytest, and commits. Its tools are Read, Glob, Grep, Edit and Write, plus Bash only for `uv sync`, `uv lock`, `uv add`, `uv remove`, `uv run ruff`, `uv run pytest`, and `git status`, `git diff`, `git add` and `git commit`. The job has a read-only token, so it cannot push. After Claude, the workflow itself commits anything Claude left, runs `uv lock`, ruff and pytest, refuses any change under `.github/` or to `.claude/settings*.json`, and saves the commits as a patch.
+2. **Implement.** The job `implement` checks out main and runs uv sync. Claude then reads the issue from a file, `_task/issue.md`, written from environment variables, and treats it as data. Claude follows AGENTS.md, writes the change and its tests, runs ruff and pytest, and commits. Its tools are Read, Glob, Grep, Edit and Write, plus Bash only for `uv sync`, `uv lock`, `uv add`, `uv remove`, `uv run ruff`, `uv run pytest`, and `git status`, `git diff`, `git add` and `git commit`. The job has a read-only token, so it cannot push. After Claude, the workflow itself commits anything Claude left, runs `uv lock`, ruff and pytest, refuses any change to the protected paths (see below), and saves the commits as a patch.
 3. **Publish.** The job `publish` applies the patch to the same commit of main and checks the paths again. It then pushes the branch `claude/issue-<n>-<short-title>`, opens a pull request with "Closes #n", the check results and Claude's summary, and comments "@codex review". It also removes `implement-ready`. All of this uses `AGENT_PAT`, so it comes from the owner's account: CI starts, and Codex reviews. If any of it fails, the issue gets a comment with a link to the run.
 4. **Review.** Codex reviews the pull request against the "Review guidelines" in AGENTS.md. If it finds nothing, it says so in a comment. If it finds problems, it submits a review with inline findings.
 5. **Fix.** A Codex review with inline findings starts two workflows:
@@ -49,7 +49,12 @@ Other rules of the loop:
 - Fixes run only on `claude/` branches, so Claude never pushes to a branch the owner opened. Codex still reviews those pull requests when asked.
 - Codex reviews only when asked, so every "@codex review" comment comes from the workflow, posted with `AGENT_PAT` from the owner's account.
 - No job that holds `AGENT_PAT` runs code from the repository. Claude's code (uv lock, ruff, pytest) runs only in the jobs that have no write token, and the publishing jobs only apply the patch, check its paths and push.
-- The workflow refuses any change under `.github/` or to `.claude/settings*.json`, including a rename out of `.github/`, so the agents cannot change the workflows that run them. Codex treats any unrequested change under `.github/` as a P1. AGENTS.md is not protected: read any change to it before you merge.
+- The workflow refuses any change to the protected paths, so the agents cannot change the workflows that run them or the rules they follow. The protected paths are:
+  - everything under `.github/`;
+  - `.claude/settings*.json`;
+  - every `AGENTS.md` and `CLAUDE.md`, in any folder and in any letter case, plus `AGENTS.override.md` and `CLAUDE.local.md`. Codex and Claude Code also read copies in subfolders, and the override and local files take precedence.
+
+  The check runs twice: in the job that runs Claude, and again in the publish or push job before anything is pushed. Edits, new files, deletions and renames are all refused, including a rename out of a protected path. A refused change fails the run, nothing is pushed, and the issue or pull request gets a comment. When an issue really needs one of these files changed, the owner changes it by hand. Codex also treats any unrequested change under `.github/` as a P1.
 - Issue titles and bodies, review text and Claude's summary reach the scripts only through the GitHub API, environment variables or files, never written into a workflow command. Claude's summary loses its @mentions and closing keywords before it goes into a pull request.
 - If Claude cannot finish a fix, the pull request gets a comment and the label `needs-human`.
 
@@ -70,7 +75,7 @@ The jobs are split by what they may do. The jobs that run Claude hold the Claude
 | `.github/workflows/claude-fix.yml` | Checks the review, counts the round, has Claude fix the findings, pushes the fix and asks Codex to review again |
 | `.github/workflows/ci.yml` | Runs ruff and pytest |
 | `.github/scripts/agentloop.py` | The steps of the loop: detect, plan-fix, finish, publish-pr and push-fix |
-| `tests/test_agentloop.py` | Tests the loop's decisions against a fake `gh`: findings or none, round counting, a moved head, forged pointers, and which pull requests are skipped |
+| `tests/test_agentloop.py` | Tests the loop's decisions against a fake `gh`: findings or none, round counting, a moved head, forged pointers, which pull requests are skipped, and that patches touching the protected paths are refused |
 | `.github/ISSUE_TEMPLATE/task.md` | The Task issue template |
 | `AGENTS.md` | Commands, rules for Claude, and the review guidelines for Codex |
 | `CLAUDE.md` | Pointers for Claude |

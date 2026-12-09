@@ -155,7 +155,8 @@ jobs:
             5. Commit your work with git add and git commit. Do not push.
             6. Write a short plain-text summary of the fix, 3 to 6 lines, to _task/summary.md.
 
-            Never change anything under .github/ or .claude/settings*.json: the workflow refuses such changes.
+            Never change anything under .github/, .claude/settings*.json, or any AGENTS.md or CLAUDE.md:
+            the workflow refuses such changes.
           claude_args: >-
             --allowedTools "Read,Glob,Grep,Edit,Write,Bash(uv sync:*),Bash(uv lock:*),Bash(uv add:*),Bash(uv remove:*),Bash(uv run ruff:*),Bash(uv run pytest:*),Bash(git status:*),Bash(git diff:*),Bash(git add:*),Bash(git commit:*)"
             --disallowedTools "WebFetch,WebSearch"
