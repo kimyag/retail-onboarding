@@ -12,6 +12,11 @@ def test_expected_tools_are_registered():
         "profile_table",
         "date_coverage",
         "run_sql",
+        "check_duplicates",
+        "find_negative_sales",
+        "find_store_gaps",
+        "check_join_coverage",
+        "check_units",
     ]
 
     _, result = asyncio.run(mcp.call_tool("ping", {}))
