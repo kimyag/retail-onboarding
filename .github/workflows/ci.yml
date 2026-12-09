@@ -18,7 +18,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # Until the repository skeleton adds pyproject.toml there is nothing to check, so the job passes.
+      # Until the repository skeleton adds pyproject.toml, only the tests of the review scripts run.
       - name: Look for pyproject.toml
         id: project
         run: |
@@ -26,12 +26,17 @@ jobs:
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::No pyproject.toml yet, so ruff and pytest are skipped."
+            echo "::notice::No pyproject.toml yet, so only tests/test_post_review.py runs."
           fi
 
       - name: Set up uv
-        if: steps.project.outputs.exists == 'true'
         uses: astral-sh/setup-uv@v10.4.2
+
+      # Without a project there is nothing to install: run the review-script tests with pytest from uvx.
+      # Once pyproject.toml exists, the Pytest step below runs them with the rest of the suite.
+      - name: Pytest, review scripts only
+        if: steps.project.outputs.exists != 'true'
+        run: uvx pytest tests/test_post_review.py
 
       # With uv.lock, the install fails if the lock file is out of date with pyproject.toml.
       - name: Install dependencies

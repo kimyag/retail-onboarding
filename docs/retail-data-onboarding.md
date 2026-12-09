@@ -232,7 +232,7 @@ retail-onboarding/
   eval/
     run_eval.py  keys/
   tests/
-    test_checks.py  test_actions.py
+    test_checks.py  test_actions.py  test_post_review.py
   runs/
 ```
 
@@ -261,7 +261,7 @@ Codex runs through its GitHub integration, on the owner's ChatGPT plan. Claude r
 
 The build loop runs from issue to merge. The owner adds codex-ready to an issue, Codex writes the change and opens a PR, CI runs the tests, and Claude reviews the PR and approves it or requests changes. When Claude approves and CI passes, the owner merges.
 
-When Claude requests changes, the PR goes back to Codex. After three rounds of requested changes, the loop stops and the owner steps in.
+When Claude requests changes, the PR goes back to Codex if the repository variable CODEX_AUTOFIX is "true"; otherwise the owner fixes it, by hand or with Codex desktop. After three rounds of requested changes, the loop stops and the owner steps in.
 
 ### Steps
 

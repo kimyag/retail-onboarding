@@ -42,7 +42,7 @@ The round is the number of earlier change requests by github-actions[bot] on the
 
 Other rules of the loop:
 
-- `ci.yml` runs ruff and pytest on every pull request and on every push to main. Until pyproject.toml exists it skips both and passes.
+- `ci.yml` runs ruff and pytest on every pull request and on every push to main. Until pyproject.toml exists it skips ruff and runs only `tests/test_post_review.py`, with pytest from uvx.
 - A newer push cancels the older `review-prepare.yml` run. Only one `claude-review.yml` run per pull request goes at a time, and a running review is never cancelled.
 - Before it asks Codex to fix, posts the "automatic Codex fix is off" comment or adds `needs-human`, the post job checks again that the pull request's head has not moved. If it has, it posts nothing more, because a newer review is coming.
 - Reviews skip draft pull requests, pull requests from forks, closed pull requests, and pull requests labeled `needs-human`.
@@ -69,6 +69,7 @@ The work is split the same way. `review-prepare.yml` runs pull request code, wit
 | `.github/scripts/prepare-review-input.sh` | Writes the review input (diff, changed files and check results) to the runner's temp folder, outside the checkout, so pytest and ruff never see the copies |
 | `.github/scripts/gather-review-context.sh` | Checks the review input and writes the review context to `_review/` |
 | `.github/scripts/post-review.sh` | Submits the review on the reviewed commit, then asks Codex to fix (only when `CODEX_AUTOFIX` is `true`) or adds `needs-human` |
+| `tests/test_post_review.py` | Runs `post-review.sh` against a fake `gh`: the `CODEX_AUTOFIX` switch, approvals, round 3, a moved head, and which token each follow-up uses |
 | `.github/prompts/claude-review.md` | The review procedure Claude follows |
 | `.github/ISSUE_TEMPLATE/task.md` | The Task issue template |
 | `AGENTS.md` | Commands and rules for Codex |
