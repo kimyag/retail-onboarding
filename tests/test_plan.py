@@ -237,9 +237,10 @@ def test_output_folder_with_glob_characters(setup):
     first = apply_plan_in(str(path), str(out), runs)
     assert "error" not in first, first
     # Put a decoy with a different row count where the glob would also match.
+    source = str(out / "sales_daily.parquet").translate(_GLOB_ESCAPES)
     duckdb.sql(
-        f"COPY (SELECT * FROM '{out / 'sales_daily.parquet'}' "
-        f"UNION ALL SELECT * FROM '{out / 'sales_daily.parquet'}') "
+        f"COPY (SELECT * FROM '{source}' "
+        f"UNION ALL SELECT * FROM '{source}') "
         f"TO '{decoy / 'sales_daily.parquet'}' (FORMAT parquet)"
     )
     result = apply_plan_in(str(path), str(out), runs)
