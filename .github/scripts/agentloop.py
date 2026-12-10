@@ -23,6 +23,7 @@ import os
 import re
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 CODEX_BOT = "chatgpt-codex-connector[bot]"
@@ -1058,6 +1059,191 @@ def cmd_merge():
             print(f"#{pull['number']}: not merged. {stop}")
 
 
+# limit and report: a Claude run that failed
+
+# Texts that mean a usage limit was reached: USAGE_LIMIT_ERROR_PREFIXES in
+# @anthropic-ai/claude-agent-sdk 0.3.337. The CLI's wording may change; an assistant
+# message's error "rate_limit" does not depend on it.
+USAGE_LIMIT_PREFIXES = (
+    "You've hit your",
+    "You've reached your",
+    "You're out of usage credits",
+    "Your org is out of usage · add funds to continue",
+    "Your org is out of usage · contact your admin",
+    "Your seat type doesn't include usage credits",
+    "Your seat type doesn't include usage",
+    "Your usage allocation has been disabled by your admin",
+    "Your group's usage limit is set to $0",
+    "Fable 5 requires usage credits",
+    "You're out of extra usage",
+    "Your seat type doesn't include extra usage",
+)
+EXECUTION_FILE = "claude-execution-output.json"  # claude-code-action's run log
+
+
+def assistant_text(message):
+    content = (message.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return content.strip()
+    blocks = content if isinstance(content, list) else []
+    texts = [b.get("text") for b in blocks if isinstance(b, dict)]
+    return " ".join(t for t in texts if isinstance(t, str)).strip()
+
+
+def reset_time(value):
+    """resetsAt as a UTC time; GitHub's runners and the owner may be in other zones."""
+    seconds = value / 1000 if value > 1e12 else value
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def usage_limit(messages):
+    """(limited, note) for the messages of a Claude run that failed.
+
+    Only error-path text counts: an assistant message that carries an error, or a
+    result with is_error. Claude's own words never do, however they read. A rejected
+    rate_limit_event only gives the reset time: the run may have gone on with extra
+    usage and failed for another reason.
+    """
+    limited, texts, resets = False, [], None
+    for message in messages if isinstance(messages, list) else []:
+        if not isinstance(message, dict):
+            continue
+        kind = message.get("type")
+        if kind == "assistant" and message.get("error"):
+            text = assistant_text(message)
+            at_limit = text.startswith(USAGE_LIMIT_PREFIXES)
+            if message["error"] == "rate_limit" or at_limit:
+                limited = True
+                texts.append(text)
+        elif kind == "result" and message.get("is_error") is True:
+            text = message.get("result")
+            text = text.strip() if isinstance(text, str) else ""
+            if text.startswith(USAGE_LIMIT_PREFIXES):
+                limited = True
+                texts.append(text)
+        elif kind == "rate_limit_event":
+            info = message.get("rate_limit_info")
+            info = info if isinstance(info, dict) else {}
+            when = info.get("resetsAt")
+            if info.get("status") == "rejected" and isinstance(when, int | float):
+                resets = when
+    if not limited:
+        return False, ""
+    note = []
+    said = next((t for t in texts if t), "")
+    if said:
+        note.append(f'Claude said: "{one_line(said)[:200]}"')
+    if resets is not None:
+        try:
+            note.append(f"The limit resets at {reset_time(resets)}")
+        except (OverflowError, OSError, ValueError):
+            pass
+    return True, ". ".join(note)
+
+
+def cmd_limit():
+    """After a Claude step failed: did it stop at the usage limit? Never fails.
+
+    Runs in the job that ran Claude, from the copy of this script made before Claude
+    ran. The note is untrusted text: the report job reads it only from env.
+    """
+    path = os.environ.get("EXECUTION_FILE") or os.path.join(
+        os.environ.get("RUNNER_TEMP", ""), EXECUTION_FILE
+    )
+    try:
+        with open(path, encoding="utf-8") as file:
+            messages = json.load(file)
+    except (OSError, ValueError):
+        messages = []
+    limited, note = usage_limit(messages)
+    set_output("limited", "true" if limited else "false")
+    set_output("limit_note", note)
+    if limited:
+        notice(f"Claude stopped at the usage limit. {note}")
+
+
+def comment_on(repo, number, body):
+    gh_json(
+        "api",
+        "--method",
+        "POST",
+        f"repos/{repo}/issues/{number}/comments",
+        "-f",
+        f"body={body}",
+    )
+
+
+def cmd_report():
+    """Tell the issue (implement) or the pull request (fix) that its Claude run failed.
+
+    A usage limit is nobody's mistake: the comment says so and how to re-run the run,
+    and no label changes, so the re-run carries on where the loop was and uses up no
+    fix round. Any other failure gets needs-human, as before. Uses the workflow's own
+    token, so the comment comes from github-actions[bot] and notifies the owner.
+    """
+    repo = env("REPO")
+    kind = env("KIND")
+    if kind not in ("implement", "fix"):
+        fail(f"KIND must be implement or fix, not {kind!r}.")
+    number = require(NUMBER_RE, env("NUMBER"), "The issue or pull request number")
+    run_id = require(NUMBER_RE, env("RUN_ID"), "The run id")
+    run_url = f"https://github.com/{repo}/actions/runs/{run_id}"
+
+    if env("LIMITED", "") == "true":
+        note = sanitize(one_line(env("LIMIT_NOTE", "")).strip()[:300], 400)
+        said = f" {note}." if note else ""
+        rerun = (
+            "Re-run it once the limit resets or more usage is available:"
+            f" `gh run rerun {run_id}`, or Re-run all jobs on {run_url}."
+        )
+        if kind == "implement":
+            body = (
+                "The Claude usage limit was reached, so the implement run stopped"
+                f" before it finished, and nothing was published.{said} The issue keeps"
+                " `implement-ready`, so the queue starts nothing else meanwhile. "
+                + rerun
+            )
+        else:
+            body = (
+                "The Claude usage limit was reached, so Claude could not fix the latest"
+                f" Codex review, and nothing was pushed.{said} This does not use up a"
+                " fix round. " + rerun
+            )
+        comment_on(repo, number, body)
+        notice(f"#{number}: the Claude usage limit was reached. Labels unchanged.")
+        return
+
+    if kind == "implement":
+        body = (
+            f"The Claude implement run did not finish or changed nothing. See the run:"
+            f" {run_url}. The issue is labeled needs-human, so the queue skips it. To"
+            " retry, close any pull request it opened, delete its claude/ branch if one"
+            " was pushed, remove needs-human, and add implement-ready again."
+        )
+    else:
+        body = (
+            "Claude could not fix the latest Codex review, so nothing was pushed. See"
+            f" the run: {run_url}"
+        )
+    comment_on(repo, number, body)
+    gh_json(
+        "api",
+        "--method",
+        "POST",
+        f"repos/{repo}/issues/{number}/labels",
+        "-f",
+        "labels[]=needs-human",
+    )
+    if kind == "implement":
+        # needs-human keeps the queue from starting the issue again at the next merge.
+        run(
+            ["gh", "api", "--method", "DELETE"]
+            + [f"repos/{repo}/issues/{number}/labels/implement-ready"],
+            check=False,
+        )
+    notice(f"#{number}: the Claude {kind} run failed. Added needs-human.")
+
+
 COMMANDS = {
     "detect": cmd_detect,
     "plan-fix": cmd_plan_fix,
@@ -1066,6 +1252,8 @@ COMMANDS = {
     "push-fix": cmd_push_fix,
     "queue": cmd_queue,
     "merge": cmd_merge,
+    "limit": cmd_limit,
+    "report": cmd_report,
 }
 
 

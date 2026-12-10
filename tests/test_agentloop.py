@@ -6,6 +6,7 @@ are imported directly. finish, publish-pr and push-fix are in test_agentloop_pub
 """
 
 import importlib.util
+import shutil
 
 import pytest
 from conftest import REPO, SCRIPT
@@ -154,6 +155,23 @@ def plan(
     if auto_fix is not None:
         env["AUTO_FIX"] = auto_fix
     return fakes.run("plan-fix", env, data)
+
+
+def test_a_rerun_after_a_failed_fix_is_the_same_round(fakes):
+    # A fix run that stopped at the usage limit pushed nothing and added no label, so
+    # re-running it plans the same review in the same round.
+    reviews = [review(100, OLD_SHA), review(REVIEW_ID, SHA)]
+    comments = [comment(100), comment(REVIEW_ID)]
+    rounds = []
+    for _ in range(2):
+        for folder in ("input", "fix-input"):
+            shutil.rmtree(fakes.root / folder, ignore_errors=True)
+        code, outputs, _, text = plan(fakes, reviews=reviews, comments=comments)
+        assert code == 0, text
+        assert outputs["action"] == "fix"
+        rounds.append(outputs["round"])
+
+    assert rounds == ["2", "2"]
 
 
 def test_round_1_with_findings_asks_claude_to_fix(fakes):
