@@ -359,3 +359,27 @@ def test_non_finite_units_in_the_log_give_error(clean, bad):
 def test_unreadable_log_gives_error(clean):
     (clean / "cleaning_log.csv").write_bytes(b"\xff\xfe\x00bad")
     assert "error" in validate_clean(str(clean))
+
+
+def test_a_relative_output_folder_starts_at_the_repository_root(
+    tmp_path, monkeypatch
+):
+    out = make_clean(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setattr("server.tools.actions.REPO_ROOT", tmp_path)
+
+    result = validate_clean(str(out.relative_to(tmp_path)))
+
+    assert result["passed"], result
+
+
+def test_a_non_finite_raw_total_fails_the_check_instead_of_crashing(tmp_path):
+    sales = SALES + "2024-02-02,2,b,nan\n"
+    out = make_clean(tmp_path, {**PLAN, "fixes": []}, sales=sales)
+
+    result = validate_clean(str(out))
+
+    assert "error" not in result, result
+    assert "unit_totals" in failed(result)

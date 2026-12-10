@@ -16,7 +16,7 @@ from server.db import literal, read_call
 from server.derive import derive_tables
 from server.fixes import LOG_COLUMNS, REMOVING, UNITS, apply_fixes
 from server.plan import KEYS, STANDARD_TABLES, PlanError, load_plan
-from server.tools.actions import mapped_query, resolve_raw_dir
+from server.tools.actions import mapped_query, repo_path, resolve_raw_dir
 
 SAMPLE_LIMIT = 20
 # A "date_in_calendar" style check: (name, column, parent table, parent column).
@@ -68,6 +68,13 @@ def _parent_check(connection, out: Path, name, column, parent, parent_column) ->
         f"WHERE {parent_column} IS NOT NULL)"
     )
     return _result(connection, name, f"SELECT count(*) FROM ({sql})", sql)
+
+
+def _number(value: float) -> str:
+    """A number as SQL text. NaN and infinity are not literals in DuckDB."""
+    if math.isfinite(value):
+        return repr(value)
+    return f"CAST('{value}' AS DOUBLE)"
 
 
 def _figures(connection, name: str, sql: str, exact: bool = False, **extra) -> dict:
@@ -227,7 +234,7 @@ def validate_clean(output_dir: str) -> dict:
     Returns {"passed": bool, "checks": [...]}, or {"error": message} when the
     folder lacks the files apply_plan writes.
     """
-    out = Path(output_dir).resolve()
+    out = repo_path(output_dir).resolve()
     needed = [f"{t}.parquet" for t in STANDARD_TABLES]
     needed += ["cleaning_plan.yaml", "cleaning_log.csv"]
     missing = [n for n in needed if not (out / n).is_file()]
@@ -269,7 +276,7 @@ def validate_clean(output_dir: str) -> dict:
             _figures(
                 connection,
                 "unit_totals",
-                f"SELECT {raw_units!r} - {units_removed!r} + {units_changed!r} "
+                f"SELECT {_number(raw_units)} - {units_removed!r} + {units_changed!r} "
                 f"AS expected, coalesce(sum({UNITS}), 0) AS actual FROM {sales}",
                 raw_units=raw_units,
                 logged_removed=units_removed,
