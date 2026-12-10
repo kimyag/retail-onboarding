@@ -111,7 +111,9 @@ def validate_plan(plan) -> dict:
             )
         spec = _mapping(f"tables.{table}", spec)
         _check_keys(f"tables.{table}", spec, {"source", "columns"})
-        if spec.get("source") not in sources:
+        if not isinstance(spec.get("source"), str):
+            raise PlanError(f"tables.{table}.source: must be a source name")
+        if spec["source"] not in sources:
             raise PlanError(
                 f"tables.{table}.source: {spec.get('source')!r} is not in sources "
                 f"{sorted(sources)}"
@@ -129,6 +131,8 @@ def validate_plan(plan) -> dict:
             if not isinstance(col.get("from"), str) or not col["from"]:
                 raise PlanError(f"{where}.from: the source column name is required")
             col_type = col.get("type", STANDARD_TABLES[table][column])
+            if not isinstance(col_type, str):
+                raise PlanError(f"{where}.type: must be text, one of {sorted(TYPES)}")
             if col_type not in TYPES:
                 raise PlanError(f"{where}.type: {col_type!r} is not in {sorted(TYPES)}")
             if "format" in col:

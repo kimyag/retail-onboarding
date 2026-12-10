@@ -131,6 +131,16 @@ def test_mapping_only_plan(setup):
             "type",
         ),
         (
+            lambda p: p["tables"]["product"].update(source=["items"]),
+            "tables.product.source",
+        ),
+        (
+            lambda p: p["tables"]["product"]["columns"]["category"].update(
+                type=["text"]
+            ),
+            "category.type",
+        ),
+        (
             lambda p: p["options"].update(fill_missing_days_with_zero="yes"),
             "true or false",
         ),
@@ -149,6 +159,18 @@ def test_bad_plan_gives_clear_error(setup, change, message):
     result = apply_plan_in(str(path), str(runs / "x"), runs)
     assert message in result["error"]
     assert not (runs / "x").exists()
+
+
+def test_integer_multiply_keeps_fraction_until_rounding(setup):
+    raw, path, runs, plan = setup
+    (raw / "s.csv").write_text("day,shop,item,grams,promo\n01/02/2024,1,a,1.5,true\n")
+    col = plan["tables"]["sales_daily"]["columns"]["units_sold"]
+    col.update(type="integer", multiply=1000)
+    path.write_text(yaml.safe_dump(plan))
+    out = runs / "toy" / "r2"
+    result = apply_plan_in(str(path), str(out), runs)
+    assert "error" not in result, result
+    assert rows(out / "sales_daily.parquet", "units_sold") == [(1500,)]
 
 
 def test_bad_inputs(setup):

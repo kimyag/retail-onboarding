@@ -49,12 +49,13 @@ def _expression(table: str, column: str, spec: dict | None) -> str:
         if "format" in spec:
             return f"CAST(strptime({source}, {_literal(spec['format'])}) AS DATE)"
         return f"CAST({source} AS DATE)"
-    expression = f"CAST({source} AS {_SQL_TYPES[col_type]})"
     if "multiply" in spec:
-        expression = f"({expression} * {float(spec['multiply'])!r})"
+        # Multiply in DOUBLE, then round to an integer, so 1.5 * 1000 stays 1500.
+        scaled = f"(CAST({source} AS DOUBLE) * {float(spec['multiply'])!r})"
         if col_type == "integer":
-            expression = f"CAST(round{expression} AS BIGINT)"
-    return expression
+            return f"CAST(round{scaled} AS BIGINT)"
+        return scaled
+    return f"CAST({source} AS {_SQL_TYPES[col_type]})"
 
 
 def _resolve_raw_dir(plan: dict) -> Path:
