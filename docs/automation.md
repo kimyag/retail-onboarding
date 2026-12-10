@@ -1,6 +1,6 @@
 # Automation
 
-This repository builds its code with two AI agents and one person. Claude writes the code for each GitHub issue, through the Claude Code GitHub Action on the owner's Claude subscription. Codex, OpenAI's coding agent, reviews each pull request through its GitHub integration on the owner's ChatGPT plan, so no OpenAI API key is involved. The owner, the person who runs the repository, starts each issue and makes every merge.
+This repository builds its code with two AI agents and one person. Claude writes the code for each GitHub issue, through the Claude Code GitHub Action on the owner's Claude subscription. Codex, OpenAI's coding agent, reviews each pull request through its GitHub integration on the owner's ChatGPT plan, so no OpenAI API key is involved. The owner, the person who runs the repository, writes the issues and reviews what the loop hands back: the queue starts each issue, and the merge workflow merges each pull request that Codex and every check passed.
 
 ## Phases and labels
 
@@ -20,7 +20,7 @@ Every issue carries one label from each of the first three groups. The fourth gr
 - **Area**: the part of the project the issue touches. `area:repo`, `area:data`, `area:server`, `area:cleaning`, `area:skill`, `area:eval`, `area:docs`, `area:automation`.
 - **Type**: the kind of change. `type:feature`, `type:fix`, `type:docs`.
 - **Size**: how much work it is. `size:S`, `size:M`, `size:L`. `size:L` means the issue is too big for one pull request: split it before it starts.
-- **Status**: `implement-ready` starts Claude on the issue. `needs-human` means a person decides what happens next: on a pull request, the fix loop stopped; on an issue, its implement run failed. `manual` keeps the queue from ever starting the issue.
+- **Status**: `implement-ready` starts Claude on the issue. `needs-human` means a person decides what happens next: on a pull request, the fix loop stopped or the pull request changes the dependencies; on an issue, its implement run failed. `manual` keeps the queue from ever starting the issue. `hold`, on a pull request or on its issue, keeps the merge workflow from merging it.
 
 Only `implement-ready` starts the automation. After each merge, the queue (see "The queue") adds it to the next ready issue, and the owner can also add it by hand. Milestones set the queue's order; they and the other labels never trigger a run. One issue is in progress at a time.
 
@@ -38,7 +38,7 @@ Only `implement-ready` starts the automation. After each merge, the queue (see "
      - its head is still the reviewed commit. If the head moved, it stops, because a newer review is coming.
    - In rounds 1 and 2, if the repository variable `AUTO_FIX` is `true`, Claude fixes the findings with the same tools and limits as in step 2. A separate job then checks the head again, pushes the fix with `AGENT_PAT` and comments "@codex review". If the workflow dropped files from the fix, that job adds their names under "Dropped files" in the pull request body. Codex reviews again, and step 5 repeats.
    - In round 3, the pull request gets the label `needs-human` and the loop stops.
-6. **Merge.** When Codex finds nothing and CI passes, the owner reads the pull request and merges it. Nothing merges on its own.
+6. **Merge.** When Codex's clean comment names the pull request's head commit and every check on that commit passed, `merge.yml` squash-merges it, unless the pull request or its issue has `needs-human` or `hold`. A pull request that changes `pyproject.toml` or `uv.lock` is not merged: it gets `needs-human` and a comment, and the owner reviews the dependencies and merges it by hand. The merge closes the issue, and the queue starts the next one. See "The merge".
 
 The round is the number of earlier commits on the pull request that got a Codex review with inline findings, plus one. A commit counts once, however many reviews it got.
 
@@ -69,11 +69,24 @@ Other rules of the loop:
 - It adds the label with `AGENT_PAT`, from the `agents` environment, because a label added with the workflow's own token would not start `claude-implement.yml`. Like the publish jobs, it runs only the loop script from main. It runs on push and issue events rather than on the pull request event, because a pull request event runs on the pull request's merge ref, which the environment refuses.
 - A merge that closes an issue sends both a push and an issue event. Queue runs go one at a time, so the second run sees the label the first one added.
 
+## The merge
+
+`merge.yml` merges Claude's pull requests once Codex and every check have passed them, so a finished issue reaches main and the queue moves on without anyone clicking merge.
+
+- It runs when Codex comments on a pull request, when CI finishes on a pull request, when another app's checks finish (such as the secret scan), and by hand with `gh workflow run merge.yml`. It runs only when the repository variable `AUTO_MERGE` is `true`.
+- It looks only at Claude's pull requests: open, not a draft, from this repository, on a `claude/` branch and opened by the owner's account, as the publish job does. The owner's own pull requests are never merged by it.
+- Codex must have passed the head commit: a comment by `chatgpt-codex-connector[bot]` that says "Didn't find any major issues" and names that commit, and no Codex review with inline findings on it. The same text from anyone else, or about an older commit, does not count. If Codex ever answers with a 👍 reaction instead of a comment, nothing merges, and the owner merges by hand.
+- Every check must have passed on the head commit: the CI check `test`, and every other check and commit status, each finished as success, neutral or skipped. When a check is re-run, its latest result counts.
+- It never merges a pull request labeled `needs-human` or `hold`, or one whose issue has either label. A pull request that changes `pyproject.toml` or `uv.lock` gets `needs-human` and a comment instead, because new dependencies need a person's review.
+- It squash-merges with the head commit it checked, so GitHub refuses the merge if anything was pushed in between. A refused merge is a warning in the run log; the next event checks again.
+- It merges with `AGENT_PAT`, from the `agents` environment, because a merge with the workflow's own token would not start CI on main or the queue. `AGENT_PAT` is the owner's token, and main's branch rule does not bind the owner, so these checks are what stand between a pull request and main. The job reads nothing from the event, never checks out or runs pull request code, and checks every open pull request from Claude against the GitHub API. Runs go one at a time.
+- With `AUTO_QUEUE`, `AUTO_FIX` and `AUTO_MERGE` all `true`, the loop works through the issues with no one in it: start, implement, review, fix, merge, next issue. With `AUTO_MERGE` set to `false`, each finished pull request waits for the owner, and nothing new starts until it is merged or closed.
+
 ## Why the secrets live in an environment
 
 Repository secrets are handed to every workflow run, including runs for pull request branches. A pull request can change a workflow file, and for a branch in this repository that changed workflow runs with the repository's secrets. So any branch Claude pushes could, in principle, read `CLAUDE_CODE_OAUTH_TOKEN` and `AGENT_PAT`.
 
-That is why both secrets live only in the GitHub environment `agents`. Its deployment branch policy allows only main. A job gets the secrets only if it declares `environment: agents` and runs on main. Jobs that start from issue events (`claude-implement.yml`) or from `workflow_run` (`claude-fix.yml`) run on main, so they get them. A job for a pull request or a review runs on the pull request's merge ref, so GitHub refuses it the environment, even if the pull request edits a workflow to ask for it. For the same reason, the repository must keep no repository-level copies of these secrets.
+That is why both secrets live only in the GitHub environment `agents`. Its deployment branch policy allows only main. A job gets the secrets only if it declares `environment: agents` and runs on main. Jobs that start from issue events (`claude-implement.yml`), from comments or check suites (`merge.yml`) or from `workflow_run` (`claude-fix.yml`, `merge.yml`) run on main, so they get them. A job for a pull request or a review runs on the pull request's merge ref, so GitHub refuses it the environment, even if the pull request edits a workflow to ask for it. For the same reason, the repository must keep no repository-level copies of these secrets.
 
 The fix loop has two stages for the same reason. `review-detect.yml` starts from the review itself, so it runs the pull request's copy of the workflow and gets no secrets. Its artifact could be forged, so `claude-fix.yml` uses it only as a pointer and checks everything against the GitHub API.
 
@@ -85,10 +98,12 @@ The jobs are split by what they may do. The jobs that run Claude hold the Claude
 | `.github/workflows/review-detect.yml` | Notices a Codex review with inline findings and saves pointers to it |
 | `.github/workflows/claude-fix.yml` | Checks the review, counts the round, has Claude fix the findings, pushes the fix and asks Codex to review again |
 | `.github/workflows/queue.yml` | Starts the next ready issue after each merge, when nothing else is in progress |
+| `.github/workflows/merge.yml` | Merges Claude's pull requests that Codex and every check passed, unless a label or a dependency change holds them |
 | `.github/workflows/ci.yml` | Runs ruff and pytest |
-| `.github/scripts/agentloop.py` | The steps of the loop: detect, plan-fix, finish, publish-pr, push-fix and queue |
+| `.github/scripts/agentloop.py` | The steps of the loop: detect, plan-fix, finish, publish-pr, push-fix, queue and merge |
 | `tests/test_agentloop.py` | Tests the loop's decisions against a fake `gh`: findings or none, round counting, findings and reviews past the first page of 100, a moved head, forged pointers, which pull requests are skipped, and the protected paths. Also the queue: its order, dependencies, skipped labels, unreadable "Depends on" lines, an open `claude/` pull request, and issues past the first page |
 | `tests/test_agentloop_publish.py` | Runs `finish`, `publish-pr` and `push-fix` in temporary git repositories, with a bare repository standing in for GitHub: the patch round trip, dropped leftover files and how they are listed, refused protected paths (edit, add, delete, rename), an existing branch, and a moved head or branch before a push |
+| `tests/test_agentloop_merge.py` | Tests the merge decisions against a fake `gh`: Codex's clean comment on the head commit only, and only from Codex; inline findings; every check finished and passed, with re-runs; `needs-human` and `hold` on the pull request or its issue; drafts, forks and other pull requests left alone; a dependency change handed to the owner; a refused merge |
 | `tests/conftest.py` | The fake `gh` (pages of 100 items) and fake `uv` the tests above use |
 | `.github/ISSUE_TEMPLATE/task.md` | The Task issue template |
 | `AGENTS.md` | Commands, rules for Claude, and the review guidelines for Codex |
@@ -96,20 +111,21 @@ The jobs are split by what they may do. The jobs that run Claude hold the Claude
 
 ## One-time setup
 
-Do these once, in this order. The automation needs two secrets and nothing else, `CLAUDE_CODE_OAUTH_TOKEN` and `AGENT_PAT`, and both go in the `agents` environment. It also reads two repository variables, `AUTO_FIX` and `AUTO_QUEUE`, which are not secrets.
+Do these once, in this order. The automation needs two secrets and nothing else, `CLAUDE_CODE_OAUTH_TOKEN` and `AGENT_PAT`, and both go in the `agents` environment. It also reads three repository variables, `AUTO_FIX`, `AUTO_QUEUE` and `AUTO_MERGE`, which are not secrets.
 
 1. **Connect Codex to GitHub.** In Codex on chatgpt.com, connect your GitHub account and give Codex access to this repository. Then turn on code review for the repository in the Codex settings. Codex reviews when someone comments "@codex review" on a pull request. On this repository, reviews have worked without a Codex environment.
 2. **Create the environment.** Create the GitHub environment `agents` (Settings, Environments). Set its deployment branches to selected branches, with main as the only one.
 3. **Create the Claude token.** On your own computer, with Claude Code installed and signed in to your Claude subscription, run `claude setup-token`. Store exactly that token as the environment secret: `gh secret set CLAUDE_CODE_OAUTH_TOKEN --env agents`. Paste it without spaces or line breaks.
-4. **Create AGENT_PAT.** In your GitHub settings, create a fine-grained personal access token for this repository only, with read and write access to Contents, Issues and Pull requests, and nothing else. Store it with `gh secret set AGENT_PAT --env agents`. It pushes Claude's branches, opens the pull requests, adds and removes `implement-ready`, and posts the "@codex review" comments.
+4. **Create AGENT_PAT.** In your GitHub settings, create a fine-grained personal access token for this repository only, with read and write access to Contents, Issues and Pull requests, and nothing else. Store it with `gh secret set AGENT_PAT --env agents`. It pushes Claude's branches, opens the pull requests, adds and removes `implement-ready`, posts the "@codex review" comments, and merges the pull requests that passed.
 5. **Remove repository-level copies.** `gh secret list` must not show either secret. Delete any copy with `gh secret delete <name>`.
-6. **Check the labels.** The labels `implement-ready`, `needs-human` and `manual` must exist. Create the last one with `gh label create manual --description "Never start this issue automatically"`.
+6. **Check the labels.** The labels `implement-ready`, `needs-human`, `manual` and `hold` must exist. Create the last two with `gh label create manual --description "Never start this issue automatically"` and `gh label create hold --description "Never merge this pull request, or this issue's pull request, automatically"`.
 7. **Protect main.** Add a branch rule for main that requires the CI check `test` to pass before a merge.
 8. **Check the Codex bot.** A Codex review starts `claude-fix.yml`, and the Claude action refuses runs started by a bot unless the bot is listed in `allowed_bots`. The fix job lists `chatgpt-codex-connector[bot]`, the account Codex uses on GitHub.
 9. **Set the fix switch.** Create the repository variable with `gh variable set AUTO_FIX --body true`. Set it to `false` to stop Claude from fixing reviews on its own.
 10. **Keep the default token read-only.** In Settings, Actions, General, under Workflow permissions, choose read-only access and turn off "Allow GitHub Actions to create and approve pull requests". The loop needs neither: each job asks for the permissions it needs, and `AGENT_PAT` opens the pull requests.
 11. **Delete merged branches.** In Settings, General, under Pull Requests, turn on "Automatically delete head branches", or run `gh api --method PATCH repos/<owner>/<repo> -F delete_branch_on_merge=true`. GitHub then deletes each `claude/` branch when its pull request is merged.
 12. **Set the queue switch.** Create the repository variable with `gh variable set AUTO_QUEUE --body true`. Set it to `false` to start every issue by hand instead.
+13. **Set the merge switch.** Create the repository variable with `gh variable set AUTO_MERGE --body true`. Set it to `false` to merge every pull request by hand instead.
 
 ## Day-to-day use
 
@@ -117,9 +133,11 @@ Do these once, in this order. The automation needs two secrets and nothing else,
 - Add `manual` to an issue that must never start by itself, for example one that has to change `.github/`, which the workflow refuses anyway.
 - To start an issue by hand, add `implement-ready` yourself. A label that is already on an issue starts nothing; take it off and put it back on.
 - To pause the queue, run `gh variable set AUTO_QUEUE --body false`. To resume, set it back to `true` and run `gh workflow run queue.yml`; changing the variable does not start a run by itself.
-- Read Codex's review next to the code before you merge. Codex flags only serious problems (P0 and P1) on GitHub.
+- Read Codex's review next to the code of any pull request you merge by hand. Codex flags only serious problems (P0 and P1) on GitHub.
+- To merge a pull request yourself, add `hold` to it, or to its issue before the issue starts. To let the workflow merge it after all, remove `hold` and run `gh workflow run merge.yml`; removing a label starts nothing by itself.
+- To pause merging, run `gh variable set AUTO_MERGE --body false`. To resume, set it back to `true` and run `gh workflow run merge.yml`.
 - To stop or start the automatic fixes, run `gh variable set AUTO_FIX --body false` (or `true`). The switch is read when a review arrives.
-- A pull request labeled `needs-human` is yours: fix it and merge it by hand, or close it and start the issue again.
+- A pull request labeled `needs-human` is yours, because the fix loop stopped or it changes the dependencies: fix it and merge it by hand, or close it and start the issue again.
 - If a pull request lists "Dropped files", check that none of them belonged to the change. A file Claude forgot to commit is not in the pull request.
 - To redo an issue, close its pull request, delete its `claude/` branch, and remove `needs-human` from the issue if it has it. Then add `implement-ready`, or let the queue start it at the next merge. The publish job refuses to reuse a branch that exists.
 - A pull request you close without merging leaves its issue open, so the queue starts that issue again at the next merge. Add `manual` or close the issue if you do not want that.
@@ -132,4 +150,4 @@ Do these once, in this order. The automation needs two secrets and nothing else,
 - **Runner files.** Every job runs on a fresh GitHub runner, which is thrown away with the checkout, the task files and Claude's working files when the job ends.
 - **Artifacts and logs.** The patch and review-pointer artifacts expire after 7 days. Run logs follow the repository's retention setting, 90 days by default.
 
-Two things stay until you remove them: the `claude/` branch of a pull request you close without merging, and the `needs-human` label.
+Two things stay until you remove them: the `claude/` branch of a pull request you close without merging, and the `needs-human` and `hold` labels.

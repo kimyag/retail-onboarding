@@ -10,6 +10,7 @@ See docs/automation.md.
   publish-pr  claude-implement.yml: apply the patch, push a new branch, open the PR.
   push-fix    claude-fix.yml: apply the patch on the PR's branch and push it.
   queue       queue.yml: add implement-ready to the next issue that is ready.
+  merge       merge.yml: merge Claude's pull requests that Codex and every check passed.
 
 Inputs come from environment variables. Results go to $GITHUB_OUTPUT.
 """
@@ -55,6 +56,18 @@ HEADING_RE = re.compile(r"^#{1,6}[ \t]")
 CLOSING_RE = re.compile(
     r"\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(\s*:?\s+)#(\d+)", re.IGNORECASE
 )
+# merge: a pull request with one of these labels, or whose issue has one, is merged
+# by a person.
+MERGE_HOLD_LABELS = {"needs-human", "hold"}
+# A change to these files changes the dependencies, so a person reviews it.
+DEPENDENCY_FILES = {"pyproject.toml", "uv.lock"}
+# The CI job that must pass; branch protection requires it too.
+REQUIRED_CHECK = "test"
+CHECK_PASSED = {"success", "neutral", "skipped"}
+# Codex answers a clean review with a comment, not a review.
+CODEX_CLEAN_RE = re.compile(r"Codex Review: Didn['’]t find any major issues")
+CODEX_REVIEWED_RE = re.compile(r"Reviewed commit:\**\s*`([0-9a-f]{7,40})`")
+ISSUE_BRANCH_RE = re.compile(r"^claude/issue-([0-9]{1,10})-")
 
 
 class Stop(Exception):
@@ -728,6 +741,138 @@ def cmd_queue():
     set_output("started", ready[0])
 
 
+# merge
+
+
+def is_claude_pull(pull, repo):
+    """Opened by the loop: from this repository, on a claude/ branch, by the owner."""
+    head = pull.get("head") or {}
+    return (
+        (head.get("repo") or {}).get("full_name") == repo
+        and head.get("ref", "").startswith(BRANCH_PREFIX)
+        and (pull.get("user") or {}).get("login") == repo.split("/")[0]
+    )
+
+
+def codex_passed(repo, number, head):
+    """Codex's clean comment names this head, and Codex has no findings on it."""
+    comments = gh_list(f"repos/{repo}/issues/{number}/comments?per_page=100")
+    clean = False
+    for comment in comments:
+        body = comment.get("body") or ""
+        if comment["user"]["login"] != CODEX_BOT or not CODEX_CLEAN_RE.search(body):
+            continue
+        reviewed = CODEX_REVIEWED_RE.search(body)
+        if reviewed and head.startswith(reviewed.group(1)):
+            clean = True
+    if not clean:
+        raise Stop(f"Codex has not passed {head[:10]}.")
+    reviews = {
+        r["id"]
+        for r in gh_list(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
+        if r["user"]["login"] == CODEX_BOT and r["commit_id"] == head
+    }
+    if reviews and any(
+        c.get("pull_request_review_id") in reviews and c["user"]["login"] == CODEX_BOT
+        for c in gh_list(f"repos/{repo}/pulls/{number}/comments?per_page=100")
+    ):
+        raise Stop(f"Codex has inline findings on {head[:10]}.")
+
+
+def checks_passed(repo, head):
+    """Every check on this head finished and passed, and the CI job is one of them."""
+    runs = gh_json("api", f"repos/{repo}/commits/{head}/check-runs?per_page=100")
+    latest = {}
+    for check in sorted(runs.get("check_runs") or [], key=lambda c: c["id"]):
+        latest[check["name"]] = check  # a re-run replaces the earlier result
+    if REQUIRED_CHECK not in latest:
+        raise Stop(f"CI has not run on {head[:10]}.")
+    waiting = sorted(n for n, c in latest.items() if c["status"] != "completed")
+    if waiting:
+        raise Stop(f"Waiting for {', '.join(waiting)}.")
+    failed = sorted(n for n, c in latest.items() if c["conclusion"] not in CHECK_PASSED)
+    if latest[REQUIRED_CHECK]["conclusion"] != "success":
+        failed = sorted(set(failed) | {REQUIRED_CHECK})
+    if failed:
+        raise Stop(f"Failed: {', '.join(failed)}.")
+    status = gh_json("api", f"repos/{repo}/commits/{head}/status")
+    if status.get("total_count") and status.get("state") != "success":
+        raise Stop(f"The commit status is {status.get('state')}.")
+
+
+def merge_pull(repo, number):
+    """Merge one pull request if Codex and every check passed it; else raise Stop."""
+    pr = gh_json("api", f"repos/{repo}/pulls/{number}")
+    if pr["state"] != "open":
+        raise Stop("It is closed.")
+    if pr["draft"]:
+        raise Stop("It is a draft.")
+    if not is_claude_pull(pr, repo):
+        raise Stop("It is not Claude's pull request.")
+    head = require(SHA_RE, pr["head"]["sha"], "The head commit")
+    labels = {label["name"] for label in pr["labels"]}
+    issue = ISSUE_BRANCH_RE.match(pr["head"]["ref"])
+    if issue:
+        found = gh_json("api", f"repos/{repo}/issues/{issue.group(1)}")
+        labels |= {label["name"] for label in found.get("labels") or []}
+    hold = sorted(labels & MERGE_HOLD_LABELS)
+    if hold:
+        raise Stop(f"Labeled {', '.join(hold)}.")
+    codex_passed(repo, number, head)
+    checks_passed(repo, head)
+
+    files = gh_list(f"repos/{repo}/pulls/{number}/files?per_page=100")
+    names = {f["filename"] for f in files} | {
+        f["previous_filename"] for f in files if f.get("previous_filename")
+    }
+    dependencies = sorted(names & DEPENDENCY_FILES)
+    if dependencies:
+        run(
+            ["gh", "api", "--method", "POST", f"repos/{repo}/issues/{number}/labels"]
+            + ["-f", "labels[]=needs-human"]
+        )
+        changed = " and ".join(f"`{name}`" for name in dependencies)
+        run(
+            ["gh", "api", "--method", "POST", f"repos/{repo}/issues/{number}/comments"]
+            + ["-f", f"body=Not merged automatically: this pull request changes "
+               f"{changed}, so a person reviews its dependencies. Merge it by hand, "
+               "or close it."]
+        )
+        notice(f"#{number} changes {', '.join(dependencies)}. Added needs-human.")
+        return
+
+    # sha= makes GitHub refuse the merge if the head moved after these checks.
+    result = run(
+        ["gh", "api", "--method", "PUT", f"repos/{repo}/pulls/{number}/merge"]
+        + ["-f", "merge_method=squash", "-f", f"sha={head}"]
+        + ["-f", f"commit_title={pr['title']} (#{number})"],
+        check=False,
+    )
+    if result.returncode != 0:
+        print(f"::warning::#{number}: GitHub refused the merge: {result.stderr[-300:]}")
+        return
+    notice(f"Merged #{number} at {head[:10]}: Codex and every check passed it.")
+    set_output("merged", number)
+
+
+def cmd_merge():
+    """Merge each of Claude's open pull requests that Codex and every check passed."""
+    repo = env("REPO")
+    pulls = [
+        p
+        for p in gh_list(f"repos/{repo}/pulls?state=open&per_page=100")
+        if is_claude_pull(p, repo)
+    ]
+    if not pulls:
+        notice("No pull request from Claude is open. Nothing to merge.")
+        return
+    for pull in sorted(pulls, key=lambda p: p["number"]):
+        try:
+            merge_pull(repo, pull["number"])
+        except Stop as stop:
+            print(f"#{pull['number']}: not merged. {stop}")
+
+
 COMMANDS = {
     "detect": cmd_detect,
     "plan-fix": cmd_plan_fix,
@@ -735,6 +880,7 @@ COMMANDS = {
     "publish-pr": cmd_publish_pr,
     "push-fix": cmd_push_fix,
     "queue": cmd_queue,
+    "merge": cmd_merge,
 }
 
 

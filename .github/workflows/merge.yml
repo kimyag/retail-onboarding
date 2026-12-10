@@ -1,0 +1,57 @@
+# Merges Claude's pull requests: when Codex's clean comment names the head commit and every check on
+# that commit passed, unless a label or a dependency change says a person reviews it. See
+# docs/automation.md.
+name: Merge
+
+on:
+  # Codex answers a clean review with a comment.
+  issue_comment:
+    types: [created]
+  # CI finished on a pull request. Codex may finish before or after CI, so both events start a check.
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  # Another app's checks finished, such as the secret scan. Suites made by Actions do not trigger this.
+  check_suite:
+    types: [completed]
+  # To check again by hand, for example after removing hold or setting AUTO_MERGE back to true.
+  workflow_dispatch:
+
+permissions: {}
+
+# Runs go one at a time; a later run finds the pull request already merged and does nothing.
+concurrency:
+  group: merge
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    # All four events run this workflow from main. The script reads nothing from the event: it checks
+    # every open pull request from Claude against the GitHub API.
+    if: >-
+      vars.AUTO_MERGE == 'true' && (
+        github.event_name == 'workflow_dispatch' ||
+        github.event_name == 'check_suite' ||
+        (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') ||
+        (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+         github.event.comment.user.login == 'chatgpt-codex-connector[bot]')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # AGENT_PAT lives in the agents environment, which only releases it to jobs on main.
+    environment: agents
+    permissions:
+      contents: read
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # A merge with the workflow's own token would not start CI on main or the queue. One with
+      # AGENT_PAT, from the owner's account, does. This job never checks out or runs pull request code.
+      - name: Merge what Codex and every check passed
+        env:
+          GH_TOKEN: ${{ secrets.AGENT_PAT }}
+          REPO: ${{ github.repository }}
+        run: python3 .github/scripts/agentloop.py merge

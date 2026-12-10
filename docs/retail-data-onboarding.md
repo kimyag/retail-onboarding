@@ -214,12 +214,13 @@ retail-onboarding/
   .github/
     ISSUE_TEMPLATE/task.md   # the Task issue template
     scripts/
-      agentloop.py           # the loop's steps: detect, plan-fix, finish, publish-pr, push-fix, queue
+      agentloop.py           # the loop's steps: detect, plan-fix, finish, publish-pr, push-fix, queue, merge
     workflows/
       claude-implement.yml   # implement-ready label: Claude implements, a second job opens the PR
       review-detect.yml      # each submitted review: notices Codex findings, no secrets
       claude-fix.yml         # from main: Claude fixes Codex's findings in rounds 1 and 2 if AUTO_FIX is "true"
       queue.yml              # after each merge: implement-ready on the next ready issue if AUTO_QUEUE is "true"
+      merge.yml              # merges Claude's PRs that Codex and every check passed, if AUTO_MERGE is "true"
       ci.yml                 # ruff and pytest
   data/
     raw/favorita_sample/  raw/m5_sample/
@@ -252,11 +253,11 @@ Each step is tracked as GitHub issues, grouped by milestone.
 
 ## Build workflow
 
-Claude writes the code, Codex reviews it, and the project owner makes the final merge. GitHub issues and pull requests connect the three. Tests and a written review checklist decide whether a change passes, not the agents' own opinion.
+Claude writes the code, Codex reviews it, and a workflow merges what passed. The project owner writes the issues and reviews what the loop hands back. GitHub issues and pull requests connect the three. Tests and a written review checklist decide whether a change passes, not the agents' own opinion.
 
 Claude runs through the Claude Code GitHub Action, on the owner's Claude subscription. Codex reviews through its GitHub integration, on the owner's ChatGPT plan. There is no OpenAI API key.
 
-The build loop runs from issue to merge. The queue adds implement-ready to the next ready issue, Claude writes the change, the workflow opens a PR, CI runs the tests, and Codex reviews the PR. When Codex finds nothing and CI passes, the owner merges.
+The build loop runs from issue to merge. The queue adds implement-ready to the next ready issue, Claude writes the change, the workflow opens a PR, CI runs the tests, and Codex reviews the PR. When Codex finds nothing and every check passes, merge.yml merges the PR, unless it needs a person's review.
 
 When Codex reports findings, Claude fixes them if the repository variable AUTO_FIX is "true"; otherwise the owner fixes them. After two rounds of fixes, a third review with findings stops the loop and the owner steps in.
 
@@ -272,7 +273,7 @@ When Codex reports findings, Claude fixes them if the repository variable AUTO_F
    - review-detect.yml runs on every submitted review, with no secrets. When the reviewer is Codex and the review has inline findings, it saves the PR number, the review id and the reviewed commit.
    - claude-fix.yml then runs from main. It checks those pointers against the GitHub API, stops if the PR's head has moved, and counts the round: earlier Codex reviews with findings on this PR, plus one.
    - In rounds 1 and 2, if AUTO_FIX is "true", Claude fixes the findings with the same limits as in step 3. A separate job pushes the fix and comments "@codex review" with AGENT_PAT, and step 6 runs again. Otherwise the owner fixes them.
-8. Stop or merge: if Codex still reports findings in round 3, the PR gets the label needs-human and the loop stops. When Codex finds nothing and CI passes, the owner reads the PR, then merges.
+8. Stop or merge: if Codex still reports findings in round 3, the PR gets the label needs-human and the loop stops. When Codex's clean comment names the PR's head commit and every check on it passed, merge.yml squash-merges the PR with AGENT_PAT, if the repository variable AUTO_MERGE is "true". It never merges a PR labeled needs-human or hold, or one whose issue is; a PR that changes pyproject.toml or uv.lock gets needs-human instead, and the owner reviews it and merges it by hand. The merge closes the issue, and the queue starts the next one.
 
 ### Issue template
 
@@ -289,11 +290,11 @@ Each issue has six parts: the goal in one sentence, a link to the doc section it
 
 - Claude runs on the owner's Claude subscription, through CLAUDE_CODE_OAUTH_TOKEN. The jobs that run Claude have a read-only GitHub token and cannot push.
 - Codex reviews through its GitHub integration, on the owner's ChatGPT plan. There is no OpenAI API key. Code review must be turned on for the repository in the Codex settings.
-- AGENT_PAT is a fine-grained personal access token for this repository only, with read and write access to Contents, Issues and Pull requests. It pushes Claude's branches, opens the PRs and posts every "@codex review" comment, so all of it comes from the owner's account and CI starts on each push. No job that holds it runs code from the repository.
+- AGENT_PAT is a fine-grained personal access token for this repository only, with read and write access to Contents, Issues and Pull requests. It pushes Claude's branches, opens the PRs, posts every "@codex review" comment and merges the PRs that passed, so all of it comes from the owner's account and CI and the queue start on each push. No job that holds it runs code from the repository.
 - The workflow refuses any change under .github/, to .claude/settings*.json, or to any AGENTS.md or CLAUDE.md, and Codex treats any unrequested change under .github/ as a P1, so the agents cannot change the workflows that run them or the rules they follow. The owner changes those files by hand.
 - Secrets: CLAUDE_CODE_OAUTH_TOKEN and AGENT_PAT only. Both live in the GitHub environment agents, which releases them only to jobs running on main, so no PR branch can read them, even by editing a workflow. Runs use the Claude subscription, the ChatGPT plan and GitHub Actions minutes.
-- Variable: AUTO_FIX. When it is "true", Claude fixes Codex's findings on its own.
-- Labels: implement-ready and needs-human.
+- Variables: AUTO_FIX, AUTO_QUEUE and AUTO_MERGE. When each is "true", Claude fixes Codex's findings on its own, the queue starts the next issue, and merge.yml merges the PRs that passed.
+- Labels: implement-ready, needs-human, manual and hold.
 - Protect the main branch: require CI to pass before a merge.
 - docs/automation.md in the repository holds the full setup steps.
 
@@ -308,4 +309,4 @@ Each open decision has a default, so work can start before it is settled.
 | Unclear fixes during a run | Stop and ask the user, or apply the safest choice and list it | Apply the safest choice, flag it, and add it to the client questions |
 | Agent runtime | Claude Code subagents, or the Claude Agent SDK in Python | Claude Code subagents, so the skill, agents and server live in one repository |
 | Which agent implements and which reviews | Codex implements and Claude reviews, or Claude implements and Codex reviews | Claude implements through the Claude Code GitHub Action, and Codex reviews when asked with "@codex review", on the ChatGPT plan, so no OpenAI API key is needed |
-| Final merge | The owner merges, or the PR merges itself after approval | The owner merges |
+| Final merge | The owner merges, or the PR merges itself after approval | The PR merges itself when Codex passed its head commit and every check passed, unless it is labeled needs-human or hold or changes the dependencies |

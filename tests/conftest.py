@@ -20,8 +20,8 @@ PR_URL = "https://github.com/owner/repo/pull/7"
 # gh: answers `gh api` from canned data and records every call. Lists come back in
 # pages of 100, like GitHub's, one JSON array per page; without --paginate, only the
 # first page. `gh pr create` saves the body it reads and prints PR_URL. `gh api
-# --input -` saves what it reads. A POST or PATCH without canned data succeeds; the
-# call named in FAKE_GH_FAIL, such as "PATCH repos/owner/repo/pulls/7", fails.
+# --input -` saves what it reads. A POST, PATCH or PUT without canned data succeeds;
+# the call named in FAKE_GH_FAIL, such as "PATCH repos/owner/repo/pulls/7", fails.
 FAKE_GH = f"""\
 import json
 import os
@@ -51,7 +51,7 @@ key = f"{{method}} {{path}}"
 if key == os.environ.get("FAKE_GH_FAIL"):
     sys.exit("gh: Server Error (HTTP 500)")
 if key not in data:
-    if method in ("POST", "PATCH"):
+    if method in ("POST", "PATCH", "PUT"):
         print("{{}}")
         sys.exit(0)
     sys.exit("gh: Not Found (HTTP 404)")
