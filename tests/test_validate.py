@@ -257,7 +257,7 @@ def test_missing_files_give_error(tmp_path):
     assert "apply_plan" in validate_clean(str(tmp_path))["error"]
 
 
-def test_unit_totals_use_the_logged_units_not_the_replay(clean):
+def test_unit_totals_use_the_logged_units(clean):
     # The grams fix scaled 3000 to 3: the log holds the 2997 units it removed.
     lines = (clean / "cleaning_log.csv").read_text().splitlines()
     assert lines[0].split(",")[3:5] == ["units_removed", "units_changed"]
@@ -333,6 +333,51 @@ def test_log_check_does_not_compare_row_values(clean):
     assert "log_matches_plan" not in failed(result)
 
 
+def test_the_same_plan_applied_three_times_logs_the_same_values_and_passes(tmp_path):
+    # Enough rows for DuckDB to add them up in parallel, where a float total can
+    # change in its last digits from one run to the next.
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    rows = (
+        "SELECT DATE '2024-01-01' + CAST(i // 5000 AS INTEGER) AS day, "
+        "CAST(i // 1000 % 5 + 1 AS VARCHAR) AS shop, 'i' || (i % 1000) AS item, "
+        "round((i * 7919 % 10007) / 97.0 - 20, 3) AS units FROM range(600000) t(i)"
+    )
+    duckdb.sql(
+        f"COPY ({rows} UNION ALL ({rows} LIMIT 2000)) TO '{raw / 's.csv'}' (HEADER)"
+    )
+    (raw / "i.csv").write_text("item\n" + "".join(f"i{n}\n" for n in range(1000)))
+    (raw / "h.csv").write_text("shop\n1\n2\n3\n4\n5\n")
+    (raw / "d.csv").write_text("day\n2024-01-01\n")
+    fixes = [
+        *PLAN["fixes"][:2],
+        {"id": "grams", "type": "scale_value", "column": "units_sold",
+         "factor": 0.001, "where": "store_id = '2' AND date < DATE '2024-02-01'",
+         "check": "find_spikes", "reason": "grams"},
+        {"id": "tests", "type": "drop_rows", "where": "sku_id = 'i7'",
+         "check": "check_join_coverage", "reason": "a test item"},
+        {"id": "code", "type": "recode_key", "column": "store_id",
+         "mapping": {"5": "9"}, "check": "check_join_coverage",
+         "reason": "store 5 is store 9"},
+    ]  # fmt: skip
+    path = tmp_path / "plan.yaml"
+    path.write_text(yaml.safe_dump({**PLAN, "raw_dir": str(raw), "fixes": fixes}))
+    runs = tmp_path / "runs"
+    runs.mkdir()
+
+    logs = []
+    for n in range(3):
+        out = runs / f"r{n}"
+        assert "error" not in apply_plan_in(str(path), str(out), runs)
+        logs.append((out / "cleaning_log.csv").read_text())
+        result = validate_clean(str(out))
+        assert result["passed"], failed(result)
+
+    assert logs[0] == logs[1] == logs[2]
+    units = {line.split(",")[0]: line.split(",")[3:5] for line in logs[0].splitlines()}
+    assert units["returns"] == units["code"] == ["0.0", "0.0"]
+
+
 def test_nan_units_in_the_raw_data_fail_unit_totals_not_the_log(tmp_path):
     # Codex on #51: a NaN made every fix log NaN, so validate_clean refused the log
     # as malformed. Fixes away from it log their own units, and only the totals fail.
@@ -351,9 +396,10 @@ def _rewrite_log(clean, change):
 
 
 @pytest.mark.parametrize(
-    "column", ["type", "rows_affected", "units_removed", "units_changed"]
+    "column",
+    ["fix_id", "type", "table", "rows_affected", "units_removed", "units_changed"],
 )
-def test_log_without_a_number_or_type_column_gives_error(clean, column):
+def test_log_without_a_needed_column_gives_error(clean, column):
     def drop(text):
         rows = [line.split(",") for line in text.splitlines()]
         at = rows[0].index(column)

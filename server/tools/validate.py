@@ -195,7 +195,7 @@ def _log_check(plan: dict, path: Path) -> dict:
 
 
 def _raw_figures(plan: dict, raw_dir: Path) -> tuple[int, float]:
-    """Count and sum mapped raw sales before fixes, without replaying the plan."""
+    """Count and sum the mapped raw sales, before any fix."""
     with duckdb.connect(config={"temp_directory": ""}) as connection:
         query = mapped_query(connection, plan, raw_dir, "sales_daily")
         return connection.execute(
