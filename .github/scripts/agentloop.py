@@ -983,16 +983,26 @@ def merge_pull(repo, number):
     }
     dependencies = sorted(names & DEPENDENCY_FILES)
     if dependencies:
-        run(
-            ["gh", "api", "--method", "POST", f"repos/{repo}/issues/{number}/labels"]
-            + ["-f", "labels[]=needs-human"]
+        # The workflow's own token, so the label and comment come from
+        # github-actions[bot] and GitHub notifies the owner; AGENT_PAT acts as the
+        # owner, who is not notified of their own comments.
+        bot_gh(
+            "api",
+            "--method",
+            "POST",
+            f"repos/{repo}/issues/{number}/labels",
+            "-f",
+            "labels[]=needs-human",
         )
         changed = " and ".join(f"`{name}`" for name in dependencies)
-        run(
-            ["gh", "api", "--method", "POST", f"repos/{repo}/issues/{number}/comments"]
-            + ["-f", f"body=Not merged automatically: this pull request changes "
-               f"{changed}, so a person reviews its dependencies. Merge it by hand, "
-               "or close it."]
+        bot_gh(
+            "api",
+            "--method",
+            "POST",
+            f"repos/{repo}/issues/{number}/comments",
+            "-f",
+            f"body=Not merged automatically: this pull request changes {changed}, so a"
+            " person reviews its dependencies. Merge it by hand, or close it.",
         )
         notice(f"#{number} changes {', '.join(dependencies)}. Added needs-human.")
         return

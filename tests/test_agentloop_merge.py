@@ -73,8 +73,12 @@ def setup(
     }
 
 
+AGENT_TOKEN, BOT_TOKEN = "agent-pat", "bot-token"
+
+
 def merge(fakes, data, env=None):
-    return fakes.run("merge", env or {}, data)
+    tokens = {"GH_TOKEN": AGENT_TOKEN, "BOT_TOKEN": BOT_TOKEN}
+    return fakes.run("merge", {**tokens, **(env or {})}, data)
 
 
 def merges(calls):
@@ -246,6 +250,20 @@ def test_merge_hands_a_dependency_change_to_a_person(fakes, files):
     assert "`uv.lock`" in writes[1][2]
     assert "@" not in writes[1][2]
     assert len(writes) == 2
+
+
+def test_merge_hands_over_from_the_bot_account_and_merges_with_agent_pat(fakes):
+    _, _, held, text = merge(fakes, setup(files=["pyproject.toml"]))
+    _, _, merged, _ = merge(fakes, setup())
+
+    # The label and comment notify the owner only if they come from another account.
+    writes = [
+        (c["path"].rsplit("/", 1)[-1], c["token"]) for c in held if c["method"] != "GET"
+    ]
+    assert writes == [("labels", BOT_TOKEN), ("comments", BOT_TOKEN)], text
+    assert {c["token"] for c in held if c["method"] == "GET"} == {AGENT_TOKEN}
+    [put] = merges(merged)
+    assert put["token"] == AGENT_TOKEN
 
 
 def test_merge_only_warns_when_github_refuses(fakes):
