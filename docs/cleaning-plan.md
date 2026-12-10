@@ -1,6 +1,6 @@
 # Cleaning plan
 
-The cleaning plan is a YAML file. The agent writes it and server code applies it (`apply_plan`). It has four parts: the source files, the column mapping into the standard tables, a list of fixes and options. The code is in `server/plan.py` (loading and validation), `server/fixes.py` (the fixes) and `server/tools/actions.py` (`apply_plan`).
+The cleaning plan is a YAML file. The agent writes it and server code applies it (`apply_plan`). It has four parts: the source files, the column mapping into the standard tables, a list of fixes and options. The code is in `server/plan.py` (loading and validation), `server/fixes.py` (the fixes), `server/derive.py` (the derived columns) and `server/tools/actions.py` (`apply_plan`).
 
 ## Format
 
@@ -21,7 +21,7 @@ A column mapping has these keys:
 - `format`: for a date, the strptime format of the source text, such as `%d/%m/%Y`. Without it, ISO dates are read.
 - `multiply`: the unit conversion, a number the value is multiplied by, such as `0.001` for grams to kilograms.
 
-Standard columns that are not mapped are null, except `is_filled_zero` and `stockout_suspect`, which are false. A table that is not in the plan is written empty. A value that does not convert stops the run with an error: nothing is guessed.
+Standard columns that are not mapped are null, except `is_filled_zero` and `stockout_suspect`, which are false. A table that is not in the plan is built from `sales_daily` (see "Derived columns"). A value that does not convert stops the run with an error: nothing is guessed.
 
 ## Fixes
 
@@ -40,13 +40,23 @@ Every fix has these keys: `id` (unique), `type`, `where`, `reason` and `check` (
 
 Flag, don't erase: only `drop_duplicates` and `drop_rows` remove rows. Their removals are in the log with the count.
 
+## Derived columns
+
+After the fixes, `apply_plan` fills the columns that no plan maps, from the final `sales_daily`. A date "has sales" when some row of it has `units_sold` above 0. Each step has a line in the cleaning log (`type` `add_missing_keys`, `build_table` or `derive_column`, `fix_id` starting with `derive-`).
+
+- product: `sales_unit` is `kg` for an item with fractional `units_sold` or `units_returned`, and `each` otherwise. A `sales_unit` that the plan maps is kept.
+- store: `first_sale_date` and `last_sale_date` are the first and last date with sales for the store. They are always derived, and empty for a store with no sales.
+- calendar: one row for each date from the first to the last date in `sales_daily`. `day_of_week` is 1 (Monday) to 7 (Sunday). `all_stores_closed` is true when no store has sales that day. From the mapped holiday source, `holiday_name` and `event_name` hold the distinct values of the day joined with `; `, so a date has one row. `is_holiday` is the mapped value (true if any row is true), or when it is not mapped, true when the day has a `holiday_name`. Source dates outside the range are dropped. Without a holiday source, these three are empty, not false.
+
+Stores and items in `sales_daily` that are missing from a mapped store or product table are added with empty values and logged (`derive-store-missing-keys`, `derive-product-missing-keys`). A table the plan does not map is built the same way, from the keys in `sales_daily` (`derive-<table>-build`), so no table is written empty.
+
 ## Output
 
 `apply_plan(plan_path, output_dir)` writes into `output_dir`, which must be under `runs/`, and never writes into the raw folder:
 
 - `sales_daily.parquet`, `product.parquet`, `store.parquet`, `calendar.parquet`, with the columns of docs/data-model.md.
 - `cleaning_plan.yaml`, a copy of the plan.
-- `cleaning_log.csv`: one line for each fix, in order, with `fix_id`, `type`, `rows_affected`, `reason` and `source_check`. It has only the header when there are no fixes.
+- `cleaning_log.csv`: one line for each fix, in order, then one for each derived step, with `fix_id`, `type`, `rows_affected`, `reason` and `source_check`. 
 - `extras/`: every raw file that no table uses, such as an oil price file, copied unchanged.
 
 A bad plan gives `{"error": message}` that names the key to change.
