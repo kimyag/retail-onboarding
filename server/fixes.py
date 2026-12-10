@@ -12,6 +12,7 @@ from pathlib import Path
 
 import duckdb
 
+from server.db import _GLOB_ESCAPES
 from server.plan import FIX_TYPES, KEYS, PlanError
 
 LOG_COLUMNS = ["fix_id", "type", "rows_affected", "reason", "source_check"]
@@ -186,10 +187,11 @@ def apply_fixes(
     if not fixes:
         return []
     path = str(parquet).replace("'", "''")
+    read_path = str(parquet).translate(_GLOB_ESCAPES).replace("'", "''")
     cols = ", ".join(_COLUMNS)
     connection.execute(
         f"CREATE OR REPLACE TABLE {_TABLE} AS SELECT {cols}, "
-        f"row_number() OVER () AS _rn FROM read_parquet('{path}')"
+        f"row_number() OVER () AS _rn FROM read_parquet('{read_path}')"
     )
     log = []
     for fix in fixes:
