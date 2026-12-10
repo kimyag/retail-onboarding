@@ -221,7 +221,15 @@ def test_the_plan_job_posts_with_the_workflow_token_never_agent_pat():
     assert "agentloop.py plan-fix" in plan_job
     tokens = [line.strip() for line in plan_job.splitlines() if "GH_TOKEN:" in line]
     assert tokens and set(tokens) == {"GH_TOKEN: ${{ github.token }}"}
-    assert "issues: write" in plan_job
+    # Round 3 labels and comments on a pull request. With pull-requests: read, GitHub
+    # refused it with 403 (#44, run 48456264489).
+    permissions = {
+        line.split("#")[0].strip()
+        for line in plan_job.splitlines()
+        if line.startswith("      ") and line.strip().endswith(("read", "write"))
+    }
+    assert "pull-requests: write" in permissions
+    assert "pull-requests: read" not in permissions
 
 
 def test_two_codex_reviews_of_one_commit_count_once(fakes):

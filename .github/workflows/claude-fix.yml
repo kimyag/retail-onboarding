@@ -21,8 +21,10 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      pull-requests: read
-      issues: write   # needs-human and its comment in round 3, from github-actions[bot]
+      # needs-human and its comment in round 3, from github-actions[bot]. They go on a pull request,
+      # which takes pull-requests: write: with issues: write alone, GitHub answers 403.
+      pull-requests: write
+      issues: write
       actions: read   # the artifact of the review-detect run
     outputs:
       action: ${{ steps.plan.outputs.action }}
