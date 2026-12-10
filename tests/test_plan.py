@@ -29,7 +29,14 @@ PLAN = {
             "columns": {"sku_id": {"from": "item"}, "category": {"from": "fam"}},
         },
     },
-    "fixes": [{"check": "find_negative_sales", "reason": "returns"}],
+    "fixes": [
+        {
+            "id": "returns",
+            "type": "split_returns",
+            "check": "find_negative_sales",
+            "reason": "returns",
+        }
+    ],
     "options": {"fill_missing_days_with_zero": False},
 }
 

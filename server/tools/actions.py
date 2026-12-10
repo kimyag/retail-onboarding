@@ -1,6 +1,7 @@
 """Tools for applying and validating cleaning plans.
 
-apply_plan applies only the column mapping. It reads the raw folder through
+apply_plan applies the column mapping and the fixes, and writes the cleaning
+log. It reads the raw folder through
 DuckDB and never writes there: output goes under runs/. A bad plan or path gives
 {"error": message}.
 """
@@ -11,6 +12,7 @@ from pathlib import Path
 import duckdb
 
 from server.db import _GLOB_ESCAPES
+from server.fixes import REMOVING, apply_fixes, write_log
 from server.plan import (
     FALSE_BY_DEFAULT,
     STANDARD_TABLES,
@@ -81,7 +83,7 @@ def _resolve_output(output_dir, raw_dir: Path, runs_dir: Path) -> Path:
 
 
 def apply_plan(plan_path: str, output_dir: str) -> dict:
-    """Apply the column mapping of a cleaning plan; output_dir must be under runs/.
+    """Apply a cleaning plan; output_dir must be under runs/.
 
     See apply_plan_in for what it writes.
     """
@@ -89,12 +91,12 @@ def apply_plan(plan_path: str, output_dir: str) -> dict:
 
 
 def apply_plan_in(plan_path: str, output_dir: str, runs_dir: str | Path) -> dict:
-    """Apply the column mapping of a cleaning plan and write the standard tables.
+    """Apply a cleaning plan (mapping, then fixes) and write the standard tables.
 
     Writes sales_daily, product, store and calendar as Parquet files in
     output_dir, a copy of the plan as cleaning_plan.yaml, and the raw files the
-    plan does not use, unchanged, in output_dir/extras/. Fixes and options are
-    not applied here. output_dir must be under runs/.
+    plan does not use, unchanged, in output_dir/extras/. Every fix is logged in
+    cleaning_log.csv. output_dir must be under runs/.
     """
     try:
         plan = load_plan(plan_path)
@@ -128,6 +130,7 @@ def _apply(plan: dict, plan_path: Path, raw_dir: Path, out: Path) -> dict:
     out = out.resolve()
     targets = {t: _destination(out, f"{t}.parquet") for t in STANDARD_TABLES}
     plan_copy = _destination(out, "cleaning_plan.yaml")
+    log_path = _destination(out, "cleaning_log.csv")
     connection = duckdb.connect(config={"temp_directory": ""})
     try:
         rows = {}
@@ -166,12 +169,15 @@ def _apply(plan: dict, plan_path: Path, raw_dir: Path, out: Path) -> dict:
                 ).fetchall()
             except duckdb.ConversionException as error:
                 raise PlanError(f"Table {table}: a value does not convert: {error}")
+            if table == "sales_daily":
+                log = apply_fixes(connection, target, plan)
             rows[table] = connection.execute(
                 "SELECT count(*) FROM read_parquet("
                 f"{_literal(str(target).translate(_GLOB_ESCAPES))})"
             ).fetchall()[0][0]
     finally:
         connection.close()
+    write_log(log, log_path)
 
     if plan_path.resolve() != plan_copy.resolve():
         shutil.copy2(plan_path, plan_copy)
@@ -183,4 +189,12 @@ def _apply(plan: dict, plan_path: Path, raw_dir: Path, out: Path) -> dict:
             destination.parent.mkdir(exist_ok=True)
             shutil.copy2(path, destination)
             extras.append(path.name)
-    return {"output_dir": str(out), "rows": rows, "extras": extras}
+    removed = sum(e["rows_affected"] for e in log if e["type"] in REMOVING)
+    return {
+        "output_dir": str(out),
+        "rows": rows,
+        "extras": extras,
+        "cleaning_log": str(log_path),
+        "fixes": len(log),
+        "rows_removed": removed,
+    }

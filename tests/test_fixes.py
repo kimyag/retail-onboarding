@@ -1,0 +1,240 @@
+import csv
+import datetime
+import re
+
+import duckdb
+import pytest
+import yaml
+
+from server.tools.actions import apply_plan_in
+
+HEADER = "day,shop,item,qty,promo\n"
+SALES = {
+    "version": 1,
+    "dataset": "toy",
+    "raw_dir": "RAW",
+    "sources": {"sales": "s.csv"},
+    "tables": {
+        "sales_daily": {
+            "source": "sales",
+            "columns": {
+                "date": {"from": "day", "type": "date"},
+                "store_id": {"from": "shop"},
+                "sku_id": {"from": "item"},
+                "units_sold": {"from": "qty"},
+                "on_promo": {"from": "promo", "type": "boolean"},
+            },
+        }
+    },
+}
+
+
+def run(tmp_path, body, fixes, options=None):
+    raw = tmp_path / "raw"
+    raw.mkdir(exist_ok=True)
+    (raw / "s.csv").write_text(HEADER + body)
+    plan = {**SALES, "raw_dir": str(raw), "fixes": fixes}
+    if options:
+        plan["options"] = options
+    path = tmp_path / "plan.yaml"
+    path.write_text(yaml.safe_dump(plan))
+    runs = tmp_path / "runs"
+    runs.mkdir(exist_ok=True)
+    out = runs / "o"
+    result = apply_plan_in(str(path), str(out), runs)
+    assert "error" not in result, result
+    sales = duckdb.sql(
+        f"SELECT * FROM '{out}/sales_daily.parquet' ORDER BY date, store_id, sku_id"
+    ).fetchall()
+    with open(out / "cleaning_log.csv", newline="") as file:
+        log = list(csv.DictReader(file))
+    return result, sales, log
+
+
+def fix(fix_type, **extra):
+    return {"id": f"f-{fix_type}", "type": fix_type, "check": "chk",
+            "reason": "because", **extra}  # fmt: skip
+
+
+def test_drop_duplicates(tmp_path):
+    body = "2024-01-01,1,a,5,false\n2024-01-01,1,a,5,false\n2024-01-02,1,a,2,false\n"
+    result, sales, log = run(tmp_path, body, [fix("drop_duplicates")])
+    assert len(sales) == 2
+    assert log[0]["rows_affected"] == "1"
+    assert result["rows_removed"] == 1
+
+
+def test_recode_key(tmp_path):
+    body = "2024-01-01,01,a,5,false\n2024-01-01,2,a,1,false\n"
+    _, sales, log = run(
+        tmp_path, body,
+        [fix("recode_key", column="store_id", mapping={"01": "1"})],
+    )  # fmt: skip
+    assert [r[1] for r in sales] == ["1", "2"]
+    assert log[0]["rows_affected"] == "1"
+
+
+def test_split_returns(tmp_path):
+    body = "2024-01-01,1,a,-3,false\n2024-01-02,1,a,4,false\n"
+    _, sales, log = run(tmp_path, body, [fix("split_returns")])
+    assert [(r[3], r[4]) for r in sales] == [(0.0, 3.0), (4.0, None)]
+    assert len(sales) == 2
+    assert log[0]["rows_affected"] == "1"
+
+
+def test_set_flag(tmp_path):
+    body = "2024-01-01,1,a,0,false\n2024-01-02,1,a,4,false\n"
+    _, sales, log = run(
+        tmp_path, body,
+        [fix("set_flag", flag="stockout_suspect", where="units_sold = 0")],
+    )  # fmt: skip
+    assert [r[7] for r in sales] == [True, False]
+    assert log[0]["rows_affected"] == "1"
+
+
+def test_fill_missing_days(tmp_path):
+    body = "2024-01-01,1,a,5,false\n2024-01-04,1,a,2,false\n2024-01-02,2,b,1,false\n"
+    result, sales, log = run(
+        tmp_path, body, [fix("fill_missing_days", where="store_id = '1'")]
+    )
+    filled = [r for r in sales if r[6]]
+    assert [r[0] for r in filled] == [
+        datetime.date(2024, 1, 2),
+        datetime.date(2024, 1, 3),
+    ]
+    assert all(r[3] == 0.0 and r[1] == "1" for r in filled)
+    assert len(sales) == 5
+    assert log[0]["rows_affected"] == "2"
+    assert result["rows_removed"] == 0
+
+
+def test_fill_option(tmp_path):
+    body = "2024-01-01,1,a,5,false\n2024-01-03,1,a,2,false\n"
+    _, sales, log = run(
+        tmp_path, body, [], {"fill_missing_days_with_zero": True}
+    )  # fmt: skip
+    assert len(sales) == 3
+    assert log[0]["type"] == "fill_missing_days"
+    assert log[0]["rows_affected"] == "1"
+
+
+def test_fix_date_format(tmp_path):
+    body = "2024-03-04,1,a,5,false\n2024-05-06,1,a,2,false\n"
+    _, sales, log = run(
+        tmp_path, body,
+        [fix("fix_date_format", where="date = DATE '2024-03-04'")],
+    )  # fmt: skip
+    assert [r[0] for r in sales] == [
+        datetime.date(2024, 4, 3),
+        datetime.date(2024, 5, 6),
+    ]
+    assert log[0]["rows_affected"] == "1"
+
+
+def test_fix_date_format_refuses_day_above_12(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "s.csv").write_text(HEADER + "2024-03-20,1,a,5,false\n")
+    plan = {**SALES, "raw_dir": str(raw), "fixes": [fix("fix_date_format")]}
+    (tmp_path / "p.yaml").write_text(yaml.safe_dump(plan))
+    (tmp_path / "runs").mkdir()
+    result = apply_plan_in(
+        str(tmp_path / "p.yaml"), str(tmp_path / "runs/o"), tmp_path / "runs"
+    )
+    assert "day above 12" in result["error"]
+
+
+def test_scale_value(tmp_path):
+    body = "2024-01-01,1,a,5000,false\n2024-01-02,1,a,2,false\n"
+    _, sales, log = run(
+        tmp_path, body,
+        [fix("scale_value", column="units_sold", factor=0.001,
+             where="units_sold > 100")],
+    )  # fmt: skip
+    assert [r[3] for r in sales] == [5.0, 2.0]
+    assert log[0]["rows_affected"] == "1"
+
+
+def test_drop_rows_and_log_columns(tmp_path):
+    body = (
+        "2024-01-01,1,a,5,false\n2024-01-02,1,test,9,false\n2024-01-03,1,test,9,false\n"
+    )
+    result, sales, log = run(
+        tmp_path, body,
+        [fix("drop_rows", where="sku_id = 'test'")],
+    )  # fmt: skip
+    assert len(sales) == 1
+    assert list(log[0]) == ["fix_id", "type", "rows_affected", "reason", "source_check"]
+    assert log[0] == {
+        "fix_id": "f-drop_rows", "type": "drop_rows", "rows_affected": "2",
+        "reason": "because", "source_check": "chk",
+    }  # fmt: skip
+    assert result["rows"]["sales_daily"] == 1
+
+
+def test_every_removal_is_logged(tmp_path):
+    body = (
+        "2024-01-01,1,a,5,false\n2024-01-01,1,a,5,false\n"
+        "2024-01-02,1,a,-1,false\n2024-01-03,1,x,7,false\n"
+    )
+    fixes = [
+        fix("drop_duplicates"),
+        fix("split_returns"),
+        fix("drop_rows", where="sku_id = 'x'"),
+        fix("set_flag", flag="on_promo"),
+    ]
+    result, sales, log = run(tmp_path, body, fixes)
+    removed = sum(int(e["rows_affected"]) for e in log if e["type"].startswith("drop_"))
+    assert removed == 4 - len(sales) == result["rows_removed"] == 2
+    assert [e["fix_id"] for e in log] == [f["id"] for f in fixes]
+
+
+def test_no_fixes_writes_header_only_log(tmp_path):
+    _, _, log = run(tmp_path, "2024-01-01,1,a,5,false\n", [])
+    assert log == []
+    assert (tmp_path / "runs/o/cleaning_log.csv").read_text().startswith("fix_id,type")
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"type": "explode"}, "fixes\\[0\\].type"),
+        ({"reason": ""}, "reason"),
+        ({"check": None}, "check"),
+        ({"bogus": 1}, "unknown keys"),
+        ({"type": "drop_rows", "flag": None}, "needs a filter"),
+        ({"type": "scale_value", "column": "units_sold"}, "factor"),
+        ({"type": "set_flag", "flag": "nope"}, "flag"),
+        ({"type": "recode_key", "column": "date", "mapping": {"a": "b"}}, "column"),
+        ({"where": "units_sold > 0 UNION SELECT 1"}, "valid condition|subquery"),
+        ({"where": "sku_id IN (SELECT 'a')"}, "subquery"),
+        ({"where": "nonexistent > 1"}, "nonexistent"),
+    ],
+)
+def test_bad_fix_is_refused(tmp_path, change, message):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "s.csv").write_text(HEADER + "2024-01-01,1,a,5,false\n")
+    bad = {**fix("set_flag", flag="on_promo"), **change}
+    bad = {k: v for k, v in bad.items() if not (k == "flag" and v is None)}
+    plan = {**SALES, "raw_dir": str(raw), "fixes": [bad]}
+    (tmp_path / "p.yaml").write_text(yaml.safe_dump(plan))
+    (tmp_path / "runs").mkdir()
+    result = apply_plan_in(
+        str(tmp_path / "p.yaml"), str(tmp_path / "runs/o"), tmp_path / "runs"
+    )
+    assert "error" in result
+    assert re.search(message, result["error"])
+
+
+def test_duplicate_fix_ids_are_refused(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "s.csv").write_text(HEADER + "2024-01-01,1,a,5,false\n")
+    plan = {**SALES, "raw_dir": str(raw), "fixes": [fix("split_returns")] * 2}
+    (tmp_path / "p.yaml").write_text(yaml.safe_dump(plan))
+    (tmp_path / "runs").mkdir()
+    result = apply_plan_in(
+        str(tmp_path / "p.yaml"), str(tmp_path / "runs/o"), tmp_path / "runs"
+    )
+    assert "used twice" in result["error"]
