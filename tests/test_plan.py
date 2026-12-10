@@ -5,6 +5,7 @@ import duckdb
 import pytest
 import yaml
 
+from server.db import _GLOB_ESCAPES
 from server.plan import PlanError, load_plan
 from server.tools.actions import apply_plan, apply_plan_in
 
@@ -29,7 +30,14 @@ PLAN = {
             "columns": {"sku_id": {"from": "item"}, "category": {"from": "fam"}},
         },
     },
-    "fixes": [{"check": "find_negative_sales", "reason": "returns"}],
+    "fixes": [
+        {
+            "id": "returns",
+            "type": "split_returns",
+            "check": "find_negative_sales",
+            "reason": "returns",
+        }
+    ],
     "options": {"fill_missing_days_with_zero": False},
 }
 
@@ -223,8 +231,21 @@ def test_symlinked_extras_is_refused(setup):
 
 def test_output_folder_with_glob_characters(setup):
     _, path, runs, _ = setup
-    (runs / "client1" / "r1").mkdir(parents=True)
+    decoy = runs / "client1" / "r1"
+    decoy.mkdir(parents=True)
     out = runs / "client[1]" / "r1"
+    first = apply_plan_in(str(path), str(out), runs)
+    assert "error" not in first, first
+    # Put a decoy with a different row count where the glob would also match.
+    source = str(out / "sales_daily.parquet").translate(_GLOB_ESCAPES)
+    duckdb.sql(
+        f"COPY (SELECT * FROM '{source}' "
+        f"UNION ALL SELECT * FROM '{source}') "
+        f"TO '{decoy / 'sales_daily.parquet'}' (FORMAT parquet)"
+    )
     result = apply_plan_in(str(path), str(out), runs)
     assert "error" not in result, result
     assert result["rows"]["sales_daily"] == 2
+    literal = str(out / "sales_daily.parquet").translate(_GLOB_ESCAPES)
+    assert len(rows(literal)) == 2
+    assert len(rows(decoy / "sales_daily.parquet")) == 4

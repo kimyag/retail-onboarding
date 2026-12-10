@@ -55,6 +55,19 @@ TYPES = {"string", "integer", "double", "boolean", "date"}
 _TOP = {"version", "dataset", "raw_dir", "sources", "tables", "fixes", "options"}
 _COLUMN = {"from", "type", "format", "multiply"}
 _OPTIONS = {"fill_missing_days_with_zero"}
+# The fix types, each with the extra keys it takes. The list is fixed.
+FIX_TYPES: dict[str, set[str]] = {
+    "drop_duplicates": {"keys"},
+    "recode_key": {"column", "mapping"},
+    "split_returns": set(),
+    "set_flag": {"flag", "value"},
+    "fill_missing_days": set(),
+    "fix_date_format": set(),
+    "scale_value": {"column", "factor"},
+    "drop_rows": set(),
+}
+_FIX_COMMON = {"id", "type", "where", "reason", "check"}
+_FLAGS = ("on_promo", "is_filled_zero", "stockout_suspect")
 
 
 class PlanError(Exception):
@@ -83,6 +96,59 @@ def load_plan(plan_path: str | Path) -> dict:
     except (yaml.YAMLError, UnicodeDecodeError) as error:
         raise PlanError(f"Plan is not valid YAML: {error}") from error
     return validate_plan(plan)
+
+
+def _text(where: str, fix: dict, key: str) -> str:
+    value = fix.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise PlanError(f"{where}.{key}: required, a non-empty text")
+    return value
+
+
+def _validate_fix(index: int, fix: dict) -> dict:
+    """Check one fix and return it with its defaults filled in."""
+    where = f"fixes[{index}]"
+    fix_type = fix.get("type")
+    if fix_type not in FIX_TYPES:
+        raise PlanError(f"{where}.type: use one of {sorted(FIX_TYPES)}")
+    _check_keys(where, fix, _FIX_COMMON | FIX_TYPES[fix_type])
+    for key in ("id", "reason", "check"):
+        _text(where, fix, key)
+    if "where" in fix:
+        _text(where, fix, "where")
+    elif fix_type == "drop_rows":
+        raise PlanError(f"{where}.where: drop_rows needs a filter for the rows")
+    fix = {**fix}
+    if fix_type == "drop_duplicates":
+        keys = fix.get("keys", KEYS["sales_daily"])
+        if (
+            not isinstance(keys, list)
+            or not keys
+            or not all(k in STANDARD_TABLES["sales_daily"] for k in keys)
+        ):
+            raise PlanError(f"{where}.keys: a list of sales_daily columns")
+        fix["keys"] = keys
+    elif fix_type == "recode_key":
+        if fix.get("column") not in ("store_id", "sku_id"):
+            raise PlanError(f"{where}.column: store_id or sku_id")
+        mapping = fix.get("mapping")
+        if not isinstance(mapping, dict) or not mapping:
+            raise PlanError(f"{where}.mapping: old key -> new key")
+        if not all(isinstance(v, str | int) for v in [*mapping, *mapping.values()]):
+            raise PlanError(f"{where}.mapping: keys and values are text or numbers")
+    elif fix_type == "set_flag":
+        if fix.get("flag") not in _FLAGS:
+            raise PlanError(f"{where}.flag: use one of {list(_FLAGS)}")
+        fix["value"] = fix.get("value", True)
+        if not isinstance(fix["value"], bool):
+            raise PlanError(f"{where}.value: true or false")
+    elif fix_type == "scale_value":
+        if fix.get("column") not in ("units_sold", "units_returned"):
+            raise PlanError(f"{where}.column: units_sold or units_returned")
+        factor = fix.get("factor")
+        if isinstance(factor, bool) or not isinstance(factor, int | float):
+            raise PlanError(f"{where}.factor: a number")
+    return fix
 
 
 def validate_plan(plan) -> dict:
@@ -152,6 +218,10 @@ def validate_plan(plan) -> dict:
     fixes = plan.get("fixes", [])
     if not isinstance(fixes, list) or not all(isinstance(f, dict) for f in fixes):
         raise PlanError("fixes must be a list of mappings")
+    fixes = [_validate_fix(i, fix) for i, fix in enumerate(fixes)]
+    ids = [fix["id"] for fix in fixes]
+    for fix_id in sorted({i for i in ids if ids.count(i) > 1}):
+        raise PlanError(f"fixes: id {fix_id!r} is used twice; ids must be unique")
     options = _mapping("options", plan.get("options", {}))
     _check_keys("options", options, _OPTIONS)
     fill = options.get("fill_missing_days_with_zero", False)
