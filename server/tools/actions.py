@@ -125,6 +125,40 @@ def _destination(out: Path, *parts: str) -> Path:
     return path
 
 
+def _mapped_query(connection, plan: dict, raw_dir: Path, table: str) -> str:
+    """Return the SQL that maps the raw source of a table to its standard columns.
+
+    A table the plan does not map gives an empty result with the standard columns.
+    """
+    columns = STANDARD_TABLES[table]
+    spec = plan["tables"].get(table)
+    if spec is None:
+        select = ", ".join(
+            f"{_expression(table, c, None)} AS {_quote(c)}" for c in columns
+        )
+        return f"SELECT {select} WHERE false"
+    path = str(raw_dir / plan["sources"][spec["source"]])
+    reader = (
+        connection.read_csv(path.translate(_GLOB_ESCAPES), all_varchar=True)
+        if path.lower().endswith(".csv")
+        else connection.read_parquet(path.translate(_GLOB_ESCAPES))
+    )
+    available = reader.columns
+    for column, col in spec["columns"].items():
+        if col["from"] not in available:
+            raise PlanError(
+                f"tables.{table}.columns.{column}.from: "
+                f"{col['from']!r} is not in {Path(path).name}. "
+                f"Columns: {available}"
+            )
+    select = ", ".join(
+        f"{_expression(table, c, spec['columns'].get(c))} AS {_quote(c)}"
+        for c in columns
+    )
+    reader.create_view("source_view", replace=True)
+    return f"SELECT {select} FROM source_view"
+
+
 def _apply(plan: dict, plan_path: Path, raw_dir: Path, out: Path) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     out = out.resolve()
@@ -134,35 +168,9 @@ def _apply(plan: dict, plan_path: Path, raw_dir: Path, out: Path) -> dict:
     connection = duckdb.connect(config={"temp_directory": ""})
     try:
         rows = {}
-        for table, columns in STANDARD_TABLES.items():
-            spec = plan["tables"].get(table)
+        for table in STANDARD_TABLES:
             target = targets[table]
-            if spec is None:
-                select = ", ".join(
-                    f"{_expression(table, c, None)} AS {_quote(c)}" for c in columns
-                )
-                query = f"SELECT {select} WHERE false"
-            else:
-                path = str(raw_dir / plan["sources"][spec["source"]])
-                reader = (
-                    connection.read_csv(path.translate(_GLOB_ESCAPES), all_varchar=True)
-                    if path.lower().endswith(".csv")
-                    else connection.read_parquet(path.translate(_GLOB_ESCAPES))
-                )
-                available = reader.columns
-                for column, col in spec["columns"].items():
-                    if col["from"] not in available:
-                        raise PlanError(
-                            f"tables.{table}.columns.{column}.from: "
-                            f"{col['from']!r} is not in {Path(path).name}. "
-                            f"Columns: {available}"
-                        )
-                select = ", ".join(
-                    f"{_expression(table, c, spec['columns'].get(c))} AS {_quote(c)}"
-                    for c in columns
-                )
-                reader.create_view("source_view", replace=True)
-                query = f"SELECT {select} FROM source_view"
+            query = _mapped_query(connection, plan, raw_dir, table)
             try:
                 connection.execute(
                     f"COPY ({query}) TO {_literal(str(target))} (FORMAT parquet)"

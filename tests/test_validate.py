@@ -1,0 +1,273 @@
+import duckdb
+import pytest
+import yaml
+
+from server.tools.actions import apply_plan_in
+from server.tools.validate import _figures, validate_clean
+
+PLAN = {
+    "version": 1,
+    "dataset": "toy",
+    "raw_dir": "RAW",
+    "sources": {"sales": "s.csv", "items": "i.csv", "shops": "h.csv", "days": "d.csv"},
+    "tables": {
+        "sales_daily": {
+            "source": "sales",
+            "columns": {
+                "date": {"from": "day", "type": "date"},
+                "store_id": {"from": "shop"},
+                "sku_id": {"from": "item"},
+                "units_sold": {"from": "units"},
+            },
+        },
+        "product": {"source": "items", "columns": {"sku_id": {"from": "item"}}},
+        "store": {"source": "shops", "columns": {"store_id": {"from": "shop"}}},
+        "calendar": {
+            "source": "days",
+            "columns": {"date": {"from": "day", "type": "date"}},
+        },
+    },
+    "fixes": [
+        {
+            "id": "dupes",
+            "type": "drop_duplicates",
+            "check": "check_duplicates",
+            "reason": "exact repeat",
+        },
+        {
+            "id": "returns",
+            "type": "split_returns",
+            "check": "find_negative_sales",
+            "reason": "returns",
+        },
+        {
+            "id": "grams",
+            "type": "scale_value",
+            "column": "units_sold",
+            "factor": 0.001,
+            "where": "store_id = '2'",
+            "check": "find_spikes",
+            "reason": "grams",
+        },
+    ],
+    "options": {"fill_missing_days_with_zero": False},
+}
+
+
+@pytest.fixture
+def clean(tmp_path):
+    return make_clean(tmp_path)
+
+
+SALES = (
+    "day,shop,item,units\n"
+    "2024-02-01,1,a,5\n2024-02-01,1,a,5\n2024-02-02,1,a,-2\n"
+    "2024-02-01,2,b,3000\n"
+)
+
+
+def make_clean(tmp_path, plan=PLAN, sales=SALES, run="r1"):
+    """Apply plan to the toy raw data under tmp_path; return the output folder,
+    runs/<run>."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "s.csv").write_text(sales)
+    (raw / "i.csv").write_text("item\na\nb\n")
+    (raw / "h.csv").write_text("shop\n1\n2\n")
+    (raw / "d.csv").write_text("day\n2024-02-01\n2024-02-02\n")
+    plan = {**plan, "raw_dir": str(raw)}
+    path = tmp_path / "plan.yaml"
+    path.write_text(yaml.safe_dump(plan))
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    out = runs / run
+    assert "error" not in apply_plan_in(str(path), str(out), runs)
+    return out
+
+
+def edit(out, table, sql):
+    """Rewrite a parquet file with a SELECT over it (the name `t`)."""
+    file = out / f"{table}.parquet"
+    duckdb.sql(
+        f"COPY (WITH t AS (SELECT * FROM '{file}') {sql}) TO '{file}.new' "
+        "(FORMAT parquet)"
+    )
+    (out / f"{table}.parquet.new").replace(file)
+
+
+def failed(result):
+    return {c["name"] for c in result["checks"] if not c["passed"]}
+
+
+def test_correct_output_passes(clean):
+    result = validate_clean(str(clean))
+    assert result["passed"], result
+    assert [c["name"] for c in result["checks"]] == [
+        "unique_keys",
+        "sku_in_product",
+        "store_in_store",
+        "date_in_calendar",
+        "row_counts",
+        "unit_totals",
+        "log_matches_plan",
+    ]
+    assert all(c["sql"] for c in result["checks"])
+
+
+def test_duplicate_key_fails_unique_keys(clean):
+    edit(clean, "product", "SELECT * FROM t UNION ALL SELECT * FROM t")
+    result = validate_clean(str(clean))
+    assert not result["passed"]
+    assert failed(result) == {"unique_keys"}
+    check = result["checks"][0]
+    assert check["count"] == 2
+    assert check["samples"][0]["table_name"] == "product"
+
+
+def test_missing_sku_fails_parent_check(clean):
+    edit(clean, "product", "SELECT * FROM t WHERE sku_id <> 'b'")
+    result = validate_clean(str(clean))
+    assert failed(result) == {"sku_in_product"}
+    check = result["checks"][1]
+    assert check["count"] == 1
+    assert check["samples"][0]["sku_id"] == "b"
+
+
+def test_missing_store_and_date_fail(clean):
+    edit(clean, "store", "SELECT * FROM t WHERE store_id <> '2'")
+    edit(clean, "calendar", "SELECT * FROM t WHERE date <> DATE '2024-02-02'")
+    assert failed(validate_clean(str(clean))) == {"store_in_store", "date_in_calendar"}
+
+
+def test_row_lost_without_log_fails_row_counts(clean):
+    edit(clean, "sales_daily", "SELECT * FROM t WHERE sku_id <> 'b'")
+    result = validate_clean(str(clean))
+    assert "row_counts" in failed(result)
+    sample = result["checks"][4]["samples"][0]
+    assert sample["expected"] == 3
+    assert sample["actual"] == 2
+
+
+def test_units_changed_without_log_fails_unit_totals(clean):
+    edit(clean, "sales_daily", "SELECT * REPLACE (units_sold + 1 AS units_sold) FROM t")
+    result = validate_clean(str(clean))
+    assert failed(result) == {"unit_totals"}
+
+
+def test_missing_log_entries_fail_log_check(clean):
+    log = clean / "cleaning_log.csv"
+    lines = log.read_text().splitlines()
+    kept = [x for x in lines if not x.startswith(("grams,", "returns,"))]
+    assert len(kept) == len(lines) - 2
+    log.write_text("\n".join(kept) + "\n")
+    result = validate_clean(str(clean))
+    assert failed(result) == {"log_matches_plan"}
+    check = result["checks"][-1]
+    assert check["count"] == 2
+    assert {x["fix_id"] for x in check["samples"]} == {"grams", "returns"}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"type": "set_flag", "flag": "stockout_suspect"},
+        {"type": "drop_rows"},
+    ],
+    ids=["set_flag", "drop_rows"],
+)
+def test_a_fix_that_affects_no_rows_passes(tmp_path, extra):
+    # No sale is in store 9, so the fix affects 0 rows and the log records 0.
+    nothing = {
+        "id": "nothing",
+        "where": "store_id = '9'",
+        "check": "check_duplicates",
+        "reason": "no row matches",
+        **extra,
+    }
+    out = make_clean(tmp_path, {**PLAN, "fixes": PLAN["fixes"] + [nothing]})
+    assert f"nothing,{extra['type']},0," in (out / "cleaning_log.csv").read_text()
+
+    result = validate_clean(str(out))
+
+    assert result["passed"], failed(result)
+
+
+@pytest.mark.parametrize(
+    "row, check",
+    [
+        (",1,a,1", "date_in_calendar"),
+        ("2024-02-02,,a,1", "store_in_store"),
+        ("2024-02-02,1,,1", "sku_in_product"),
+    ],
+    ids=["blank-date", "blank-store", "blank-sku"],
+)
+def test_a_sale_with_a_blank_key_fails_its_parent_check(tmp_path, row, check):
+    out = make_clean(tmp_path, sales=SALES + row + "\n")
+
+    result = validate_clean(str(out))
+
+    # The sale cannot join to its parent table; nothing else is wrong with it.
+    assert failed(result) == {check}
+    [found] = next(c for c in result["checks"] if c["name"] == check)["samples"]
+    assert list(found.values()) == [None, 1]
+
+
+def test_log_check_reads_the_log_in_a_folder_with_glob_characters(tmp_path):
+    # DuckDB reads `client[1]` as a pattern that matches `client1`. The decoy log
+    # there would make the log check fail if the path were not escaped.
+    out = make_clean(tmp_path, run="client[1]/r1")
+    decoy = tmp_path / "runs" / "client1" / "r1"
+    decoy.mkdir(parents=True)
+    (decoy / "cleaning_log.csv").write_text(
+        "fix_id,type,rows_affected,reason,source_check\nother,drop_rows,9,x,y\n"
+    )
+
+    result = validate_clean(str(out))
+
+    assert result["passed"], failed(result)
+
+
+def test_changed_reason_or_source_check_fails_log_check(clean):
+    log = clean / "cleaning_log.csv"
+    log.write_text(log.read_text().replace("exact repeat", "").replace(
+        "find_spikes", "other_check"))
+    result = validate_clean(str(clean))
+    assert failed(result) == {"log_matches_plan"}
+    check = result["checks"][-1]
+    assert {s["fix_id"] for s in check["samples"]} >= {"dupes", "grams"}
+
+
+def test_removed_log_columns_fail_log_check(clean):
+    log = clean / "cleaning_log.csv"
+    rows = [line.split(",")[:3] for line in log.read_text().splitlines()]
+    log.write_text("\n".join(",".join(r) for r in rows) + "\n")
+    check = validate_clean(str(clean))["checks"][-1]
+    assert not check["passed"]
+    assert {s["column"] for s in check["samples"]} == {"reason", "source_check"}
+
+
+def test_log_check_sql_is_executable(clean):
+    check = validate_clean(str(clean))["checks"][-1]
+    rerun = duckdb.connect().execute(check["sql"]).fetchall()
+    assert rerun == []
+
+
+def test_row_counts_are_compared_exactly():
+    big = 1_000_000_000
+    assert not _figures("row_counts", big, big - 1, "", exact=True)["passed"]
+    assert _figures("row_counts", big, big, "", exact=True)["passed"]
+
+
+def test_samples_are_capped_at_20(clean):
+    edit(
+        clean,
+        "sales_daily",
+        "SELECT * REPLACE (CAST(i AS VARCHAR) AS sku_id) FROM t, range(30) r(i)",
+    )
+    check = validate_clean(str(clean))["checks"][1]
+    assert check["count"] == 30
+    assert len(check["samples"]) == 20
+
+
+def test_missing_files_give_error(tmp_path):
+    assert "apply_plan" in validate_clean(str(tmp_path))["error"]
