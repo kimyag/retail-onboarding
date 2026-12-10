@@ -11,6 +11,8 @@ from conftest import PR_URL
 
 BRANCH = "claude/issue-21-skeleton-follow-ups"
 TOKEN = "s3cr3t-push-token"
+# Eleven digits: GitHub ids are 64-bit, and run ids are already this long.
+LONG_NUMBER = 12345678901
 BASE_FILES = {
     ".gitignore": "_task/\n",
     "README.md": "hello\n",
@@ -357,11 +359,11 @@ def test_finish_refuses_protected_paths(fakes, base, change, refused):
 # publish-pr
 
 
-def publish(fakes, input_dir):
+def publish(fakes, input_dir, number=21):
     return fakes.run(
         "publish-pr",
         {
-            "ISSUE_NUMBER": "21",
+            "ISSUE_NUMBER": str(number),
             "ISSUE_TITLE": "Skeleton follow-ups",
             "INPUT_DIR": str(input_dir),
             "GH_TOKEN": TOKEN,
@@ -401,6 +403,19 @@ def test_publish_pr_pushes_the_branch_and_opens_the_pull_request(fakes, base):
     assert "| ruff | pass |" in body
     assert "Files changed: 1. Run: https://example.invalid/run/1" in body
     assert "Dropped files" not in body
+
+
+def test_publish_pr_accepts_an_eleven_digit_issue_number(fakes, base):
+    input_dir, _ = make_patch(fakes, base, edit_code)
+
+    code, _, calls, text = publish(fakes, input_dir, number=LONG_NUMBER)
+
+    assert code == 0, text
+    branch = f"claude/issue-{LONG_NUMBER}-skeleton-follow-ups"
+    assert remote_head(fakes, branch)
+    assert calls[0]["args"][calls[0]["args"].index("--head") + 1] == branch
+    assert calls[-1]["args"][:3] == ["issue", "edit", str(LONG_NUMBER)]
+    assert fakes.body.startswith(f"Closes #{LONG_NUMBER}.\n")
 
 
 def test_publish_pr_lists_the_dropped_files(fakes, base):
@@ -449,13 +464,13 @@ def test_publish_pr_refuses_protected_paths(fakes, base, change, refused):
 # push-fix
 
 
-def push_fix(fakes, input_dir, head, current_head=None, body=None, **env):
+def push_fix(fakes, input_dir, head, current_head=None, body=None, number=7, **env):
     """Run push-fix for the PR head `head`, with GitHub reporting `current_head`."""
     pr = {"head": {"sha": current_head or head}, "body": body}
     return fakes.run(
         "push-fix",
         {
-            "PR_NUMBER": "7",
+            "PR_NUMBER": str(number),
             "HEAD_SHA": head,
             "HEAD_REF": BRANCH,
             "INPUT_DIR": str(input_dir),
@@ -463,7 +478,7 @@ def push_fix(fakes, input_dir, head, current_head=None, body=None, **env):
             "PUSH_TOKEN": TOKEN,
             **env,
         },
-        data={"GET repos/owner/repo/pulls/7": pr},
+        data={f"GET repos/owner/repo/pulls/{number}": pr},
         cwd=clone(fakes, f"push-{input_dir.name}"),
     )
 
@@ -496,6 +511,20 @@ def test_push_fix_pushes_the_fix_and_asks_codex_to_review(fakes, pr_head):
     assert tree(fakes, fakes.remote, new_head) == tree(fakes, work, "HEAD")
     assert comments(calls) == [CODEX_REVIEW]
     assert body_edits(calls) == []
+
+
+def test_push_fix_accepts_an_eleven_digit_pull_request(fakes, pr_head):
+    input_dir, _ = make_patch(fakes, pr_head, edit_code)
+    (input_dir / "dropped.txt").write_text("")
+
+    code, _, calls, text = push_fix(fakes, input_dir, pr_head, number=LONG_NUMBER)
+
+    assert code == 0, text
+    assert fakes.rev(fakes.remote, f"{remote_head(fakes)}^") == pr_head
+    assert comments(calls) == [
+        ["pr", "comment", str(LONG_NUMBER), "--repo", "owner/repo", "--body",
+         "@codex review"],
+    ]  # fmt: skip
 
 
 def test_push_fix_lists_the_dropped_files_in_the_pr_body(fakes, pr_head):

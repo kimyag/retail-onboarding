@@ -25,6 +25,8 @@ jobs:
       issues: read
     outputs:
       changed: ${{ steps.finish.outputs.changed }}
+      limited: ${{ steps.limit.outputs.limited }}
+      limit_note: ${{ steps.limit.outputs.limit_note }}
     steps:
       - name: Check out main
         uses: actions/checkout@v7
@@ -63,6 +65,7 @@ jobs:
           git config user.email "claude[bot]@users.noreply.github.com"
 
       - name: Claude implements the issue
+        id: claude
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -88,6 +91,15 @@ jobs:
           claude_args: >-
             --allowedTools "Read,Glob,Grep,Edit,Write,Bash(uv sync:*),Bash(uv lock:*),Bash(uv add:*),Bash(uv remove:*),Bash(uv run ruff:*),Bash(uv run pytest:*),Bash(rm:*),Bash(git status:*),Bash(git diff:*),Bash(git add:*),Bash(git commit:*)"
             --disallowedTools "WebFetch,WebSearch"
+
+      # A usage limit is nobody's mistake: the report job then says so and leaves the labels, so
+      # the run can be re-run. Reads only the action's run log.
+      - name: Check for the Claude usage limit
+        id: limit
+        if: ${{ !cancelled() && steps.claude.outcome == 'failure' }}
+        env:
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+        run: python3 "$RUNNER_TEMP/agentloop.py" limit
 
       # Runs Claude's code (uv lock, ruff, pytest) here, in a job with no write token.
       - name: Drop what Claude did not commit, check and write the patch
@@ -150,16 +162,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       issues: write
     steps:
-      # needs-human keeps the queue from starting the issue again at the next merge.
+      - name: Check out main
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # At the usage limit: a comment on how to re-run, labels unchanged. Otherwise: a comment and
+      # needs-human, which keeps the queue from starting the issue again. The note comes from the
+      # job that ran Claude, so it reaches the script only through env.
       - name: Tell the issue
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          gh issue comment "$ISSUE_NUMBER" --repo "$REPO" \
-            --body "The Claude implement run did not finish or changed nothing. See the run: $RUN_URL. The issue is labeled needs-human, so the queue skips it. To retry, close any pull request it opened, delete its claude/ branch if one was pushed, remove needs-human, and add implement-ready again."
-          gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --remove-label implement-ready --add-label needs-human
+          KIND: implement
+          NUMBER: ${{ github.event.issue.number }}
+          RUN_ID: ${{ github.run_id }}
+          LIMITED: ${{ needs.implement.outputs.limited }}
+          LIMIT_NOTE: ${{ needs.implement.outputs.limit_note }}
+        run: python3 .github/scripts/agentloop.py report

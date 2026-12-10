@@ -23,6 +23,7 @@ import os
 import re
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 CODEX_BOT = "chatgpt-codex-connector[bot]"
@@ -44,7 +45,10 @@ DROPPED_INTRO = (
 # copies in subfolders, and the override and local variants take precedence.
 RULE_FILES = {"agents.md", "agents.override.md", "claude.md", "claude.local.md"}
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-NUMBER_RE = re.compile(r"^[0-9]{1,10}$")
+# Every GitHub id (run, review, comment, pull request, issue) is a 64-bit integer:
+# up to 20 digits. Run ids are already eleven digits, such as 48456264489.
+ID = r"[0-9]{1,20}"
+ID_RE = re.compile(rf"^{ID}$")
 BRANCH_RE = re.compile(r"^claude/[A-Za-z0-9._/-]{1,200}$")
 MENTION_RE = re.compile(r"@(?=[A-Za-z0-9-])")
 # The queue never starts an issue with one of these labels. It adds manual itself
@@ -71,7 +75,7 @@ DEPENDS_HEADING_RE = re.compile(r"^#{1,6}[ \t]*depends on[ \t]*:?[ \t]*$", re.I)
 DEPENDS_LINE_RE = re.compile(
     r"^[ \t]*(?:\*\*)?depends on(?::\*\*|\*\*:|:)[ \t]*(.*)$", re.IGNORECASE
 )
-DEPENDS_VALUE_RE = re.compile(r"^(?:none|#\d{1,10}(?:[ \t]*,[ \t]*#\d{1,10})*)$", re.I)
+DEPENDS_VALUE_RE = re.compile(rf"^(?:none|#{ID}(?:[ \t]*,[ \t]*#{ID})*)$", re.I)
 HEADING_RE = re.compile(r"^#{1,6}[ \t]")
 CLOSING_RE = re.compile(
     r"\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(\s*:?\s+)#(\d+)", re.IGNORECASE
@@ -87,7 +91,7 @@ CHECK_PASSED = {"success", "neutral", "skipped"}
 # Codex answers a clean review with a comment, not a review.
 CODEX_CLEAN_RE = re.compile(r"Codex Review: Didn['’]t find any major issues")
 CODEX_REVIEWED_RE = re.compile(r"Reviewed commit:\**\s*`([0-9a-f]{7,40})`")
-ISSUE_BRANCH_RE = re.compile(r"^claude/issue-([0-9]{1,10})-")
+ISSUE_BRANCH_RE = re.compile(rf"^claude/issue-({ID})-")
 
 
 class Stop(Exception):
@@ -255,8 +259,8 @@ def cmd_detect():
         set_output("findings", 0)
         return
     repo = env("REPO")
-    pr = require(NUMBER_RE, env("PR_NUMBER"), "PR_NUMBER")
-    review_id = require(NUMBER_RE, env("REVIEW_ID"), "REVIEW_ID")
+    pr = require(ID_RE, env("PR_NUMBER"), "PR_NUMBER")
+    review_id = require(ID_RE, env("REVIEW_ID"), "REVIEW_ID")
     sha = require(SHA_RE, env("REVIEWED_SHA"), "REVIEWED_SHA")
     comments = gh_list(
         f"repos/{repo}/pulls/{pr}/reviews/{review_id}/comments?per_page=100"
@@ -324,11 +328,9 @@ def findings_markdown(pr, review, findings, round_):
 def plan_fix():
     repo = env("REPO")
     input_dir = Path(env("INPUT_DIR"))
-    pr_number = require(
-        NUMBER_RE, read_small(input_dir / "pr-number.txt"), "pr-number.txt"
-    )
+    pr_number = require(ID_RE, read_small(input_dir / "pr-number.txt"), "pr-number.txt")
     review_id = int(
-        require(NUMBER_RE, read_small(input_dir / "review-id.txt"), "review-id.txt")
+        require(ID_RE, read_small(input_dir / "review-id.txt"), "review-id.txt")
     )
     sha = require(
         SHA_RE, read_small(input_dir / "reviewed-sha.txt"), "reviewed-sha.txt"
@@ -564,7 +566,7 @@ def push(repo, branch):
 
 def cmd_publish_pr():
     repo = env("REPO")
-    number = require(NUMBER_RE, env("ISSUE_NUMBER"), "ISSUE_NUMBER")
+    number = require(ID_RE, env("ISSUE_NUMBER"), "ISSUE_NUMBER")
     title = env("ISSUE_TITLE").strip()[:200] or f"Issue {number}"
     input_dir = Path(env("INPUT_DIR"))
     base = require(SHA_RE, read_small(input_dir / "base-sha.txt"), "base-sha.txt")
@@ -622,7 +624,7 @@ def cmd_publish_pr():
 
 def cmd_push_fix():
     repo = env("REPO")
-    pr = require(NUMBER_RE, env("PR_NUMBER"), "PR_NUMBER")
+    pr = require(ID_RE, env("PR_NUMBER"), "PR_NUMBER")
     head = require(SHA_RE, env("HEAD_SHA"), "HEAD_SHA")
     branch = require(BRANCH_RE, env("HEAD_REF"), "HEAD_REF")
     input_dir = Path(env("INPUT_DIR"))
@@ -698,7 +700,7 @@ def parse_depends(body):
     value = values[0].removesuffix(".").strip()
     if not DEPENDS_VALUE_RE.match(value):
         return None
-    return sorted({int(number) for number in re.findall(r"\d+", value)})
+    return sorted({int(number) for number in re.findall(r"[0-9]+", value)})
 
 
 def queue_order(issue):
@@ -1162,6 +1164,191 @@ def cmd_merge():
             print(f"#{pull['number']}: not merged. {stop}")
 
 
+# limit and report: a Claude run that failed
+
+# Texts that mean a usage limit was reached: USAGE_LIMIT_ERROR_PREFIXES in
+# @anthropic-ai/claude-agent-sdk 0.3.337. The CLI's wording may change; an assistant
+# message's error "rate_limit" does not depend on it.
+USAGE_LIMIT_PREFIXES = (
+    "You've hit your",
+    "You've reached your",
+    "You're out of usage credits",
+    "Your org is out of usage · add funds to continue",
+    "Your org is out of usage · contact your admin",
+    "Your seat type doesn't include usage credits",
+    "Your seat type doesn't include usage",
+    "Your usage allocation has been disabled by your admin",
+    "Your group's usage limit is set to $0",
+    "Fable 5 requires usage credits",
+    "You're out of extra usage",
+    "Your seat type doesn't include extra usage",
+)
+EXECUTION_FILE = "claude-execution-output.json"  # claude-code-action's run log
+
+
+def assistant_text(message):
+    content = (message.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return content.strip()
+    blocks = content if isinstance(content, list) else []
+    texts = [b.get("text") for b in blocks if isinstance(b, dict)]
+    return " ".join(t for t in texts if isinstance(t, str)).strip()
+
+
+def reset_time(value):
+    """resetsAt as a UTC time; GitHub's runners and the owner may be in other zones."""
+    seconds = value / 1000 if value > 1e12 else value
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def usage_limit(messages):
+    """(limited, note) for the messages of a Claude run that failed.
+
+    Only error-path text counts: an assistant message that carries an error, or a
+    result with is_error. Claude's own words never do, however they read. A rejected
+    rate_limit_event only gives the reset time: the run may have gone on with extra
+    usage and failed for another reason.
+    """
+    limited, texts, resets = False, [], None
+    for message in messages if isinstance(messages, list) else []:
+        if not isinstance(message, dict):
+            continue
+        kind = message.get("type")
+        if kind == "assistant" and message.get("error"):
+            text = assistant_text(message)
+            at_limit = text.startswith(USAGE_LIMIT_PREFIXES)
+            if message["error"] == "rate_limit" or at_limit:
+                limited = True
+                texts.append(text)
+        elif kind == "result" and message.get("is_error") is True:
+            text = message.get("result")
+            text = text.strip() if isinstance(text, str) else ""
+            if text.startswith(USAGE_LIMIT_PREFIXES):
+                limited = True
+                texts.append(text)
+        elif kind == "rate_limit_event":
+            info = message.get("rate_limit_info")
+            info = info if isinstance(info, dict) else {}
+            when = info.get("resetsAt")
+            if info.get("status") == "rejected" and isinstance(when, int | float):
+                resets = when
+    if not limited:
+        return False, ""
+    note = []
+    said = next((t for t in texts if t), "")
+    if said:
+        note.append(f'Claude said: "{one_line(said)[:200]}"')
+    if resets is not None:
+        try:
+            note.append(f"The limit resets at {reset_time(resets)}")
+        except (OverflowError, OSError, ValueError):
+            pass
+    return True, ". ".join(note)
+
+
+def cmd_limit():
+    """After a Claude step failed: did it stop at the usage limit? Never fails.
+
+    Runs in the job that ran Claude, from the copy of this script made before Claude
+    ran. The note is untrusted text: the report job reads it only from env.
+    """
+    path = os.environ.get("EXECUTION_FILE") or os.path.join(
+        os.environ.get("RUNNER_TEMP", ""), EXECUTION_FILE
+    )
+    try:
+        with open(path, encoding="utf-8") as file:
+            messages = json.load(file)
+    except (OSError, ValueError):
+        messages = []
+    limited, note = usage_limit(messages)
+    set_output("limited", "true" if limited else "false")
+    set_output("limit_note", note)
+    if limited:
+        notice(f"Claude stopped at the usage limit. {note}")
+
+
+def comment_on(repo, number, body):
+    gh_json(
+        "api",
+        "--method",
+        "POST",
+        f"repos/{repo}/issues/{number}/comments",
+        "-f",
+        f"body={body}",
+    )
+
+
+def cmd_report():
+    """Tell the issue (implement) or the pull request (fix) that its Claude run failed.
+
+    A usage limit is nobody's mistake: the comment says so and how to re-run the run,
+    and no label changes, so the re-run carries on where the loop was and uses up no
+    fix round. Any other failure gets needs-human, as before. Uses the workflow's own
+    token, so the comment comes from github-actions[bot] and notifies the owner.
+    """
+    repo = env("REPO")
+    kind = env("KIND")
+    if kind not in ("implement", "fix"):
+        fail(f"KIND must be implement or fix, not {kind!r}.")
+    number = require(ID_RE, env("NUMBER"), "The issue or pull request number")
+    run_id = require(ID_RE, env("RUN_ID"), "The run id")
+    run_url = f"https://github.com/{repo}/actions/runs/{run_id}"
+
+    if env("LIMITED", "") == "true":
+        note = sanitize(one_line(env("LIMIT_NOTE", "")).strip()[:300], 400)
+        said = f" {note}." if note else ""
+        rerun = (
+            "Re-run it once the limit resets or more usage is available:"
+            f" `gh run rerun {run_id}`, or Re-run all jobs on {run_url}."
+        )
+        if kind == "implement":
+            body = (
+                "The Claude usage limit was reached, so the implement run stopped"
+                f" before it finished, and nothing was published.{said} The issue keeps"
+                " `implement-ready`, so the queue starts nothing else meanwhile. "
+                + rerun
+            )
+        else:
+            body = (
+                "The Claude usage limit was reached, so Claude could not fix the latest"
+                f" Codex review, and nothing was pushed.{said} This does not use up a"
+                " fix round. " + rerun
+            )
+        comment_on(repo, number, body)
+        notice(f"#{number}: the Claude usage limit was reached. Labels unchanged.")
+        return
+
+    if kind == "implement":
+        body = (
+            f"The Claude implement run did not finish or changed nothing. See the run:"
+            f" {run_url}. The issue is labeled needs-human, so the queue skips it. To"
+            " retry, close any pull request it opened, delete its claude/ branch if one"
+            " was pushed, remove needs-human, and add implement-ready again."
+        )
+    else:
+        body = (
+            "Claude could not fix the latest Codex review, so nothing was pushed. See"
+            f" the run: {run_url}"
+        )
+    comment_on(repo, number, body)
+    gh_json(
+        "api",
+        "--method",
+        "POST",
+        f"repos/{repo}/issues/{number}/labels",
+        "-f",
+        "labels[]=needs-human",
+    )
+    if kind == "implement":
+        # needs-human keeps the queue from starting the issue again at the next merge.
+        run(
+            ["gh", "api", "--method", "DELETE"]
+            + [f"repos/{repo}/issues/{number}/labels/implement-ready"],
+            check=False,
+        )
+    notice(f"#{number}: the Claude {kind} run failed. Added needs-human.")
+
+
 COMMANDS = {
     "detect": cmd_detect,
     "plan-fix": cmd_plan_fix,
@@ -1170,6 +1357,8 @@ COMMANDS = {
     "push-fix": cmd_push_fix,
     "queue": cmd_queue,
     "merge": cmd_merge,
+    "limit": cmd_limit,
+    "report": cmd_report,
 }
 
 

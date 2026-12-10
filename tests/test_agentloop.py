@@ -6,6 +6,7 @@ are imported directly. finish, publish-pr and push-fix are in test_agentloop_pub
 """
 
 import importlib.util
+import shutil
 
 import pytest
 from conftest import REPO, SCRIPT
@@ -16,7 +17,9 @@ OLD_SHA = "b" * 40
 OLDER_SHA = "c" * 40
 NEWER_SHA = "d" * 40
 BRANCH = "claude/issue-21-skeleton-follow-ups"
-REVIEW_ID = 300
+# Eleven digits, longer than ids once were, so every detect and plan test reads one.
+REVIEW_ID = 12345678901
+LONG_NUMBER = 12345678902
 
 spec = importlib.util.spec_from_file_location("agentloop", SCRIPT)
 agentloop = importlib.util.module_from_spec(spec)
@@ -30,15 +33,15 @@ def writes(calls):
 # detect
 
 
-def detect(fakes, *, reviewer=CODEX, comments=()):
+def detect(fakes, *, reviewer=CODEX, comments=(), pr=7):
     data = {
-        f"GET repos/{REPO}/pulls/7/reviews/{REVIEW_ID}/comments?per_page=100": list(
+        f"GET repos/{REPO}/pulls/{pr}/reviews/{REVIEW_ID}/comments?per_page=100": list(
             comments
         )
     }
     env = {
         "REVIEWER": reviewer,
-        "PR_NUMBER": "7",
+        "PR_NUMBER": str(pr),
         "REVIEW_ID": str(REVIEW_ID),
         "REVIEWED_SHA": SHA,
         "OUT_DIR": str(fakes.root / "out"),
@@ -55,6 +58,16 @@ def test_detect_saves_pointers_when_codex_has_findings(fakes):
     assert (out / "pr-number.txt").read_text().strip() == "7"
     assert (out / "review-id.txt").read_text().strip() == str(REVIEW_ID)
     assert (out / "reviewed-sha.txt").read_text().strip() == SHA
+
+
+def test_detect_accepts_an_eleven_digit_pull_request_and_review(fakes):
+    code, outputs, _, text = detect(fakes, comments=[{"id": 1}], pr=LONG_NUMBER)
+
+    assert code == 0, text
+    assert outputs["findings"] == "1"
+    out = fakes.root / "out"
+    assert (out / "pr-number.txt").read_text().strip() == str(LONG_NUMBER)
+    assert (out / "review-id.txt").read_text().strip() == str(REVIEW_ID)
 
 
 def test_detect_saves_nothing_when_codex_has_no_findings(fakes):
@@ -114,9 +127,10 @@ def plan(
     run_sha=SHA,
     run_branch=BRANCH,
     auto_fix="true",
+    number=7,
 ):
     pr = {
-        "number": 7,
+        "number": number,
         "state": "open",
         "draft": False,
         "labels": [],
@@ -130,7 +144,7 @@ def plan(
             comment(REVIEW_ID, path="tests/test_db.py", line=3, body="Add a test."),
         ]
     reviews = [the_review] if reviews is None else reviews
-    base = f"repos/{REPO}/pulls/7"
+    base = f"repos/{REPO}/pulls/{number}"
     data = {
         f"GET {base}/reviews/{REVIEW_ID}": the_review,
         f"GET {base}": pr,
@@ -139,7 +153,7 @@ def plan(
     }
     input_dir = fakes.root / "input"
     input_dir.mkdir()
-    pointers = {"pr-number.txt": "7", "review-id.txt": str(REVIEW_ID)}
+    pointers = {"pr-number.txt": str(number), "review-id.txt": str(REVIEW_ID)}
     pointers["reviewed-sha.txt"] = SHA
     pointers.update(artifact or {})
     for name, value in pointers.items():
@@ -156,6 +170,23 @@ def plan(
     return fakes.run("plan-fix", env, data)
 
 
+def test_a_rerun_after_a_failed_fix_is_the_same_round(fakes):
+    # A fix run that stopped at the usage limit pushed nothing and added no label, so
+    # re-running it plans the same review in the same round.
+    reviews = [review(100, OLD_SHA), review(REVIEW_ID, SHA)]
+    comments = [comment(100), comment(REVIEW_ID)]
+    rounds = []
+    for _ in range(2):
+        for folder in ("input", "fix-input"):
+            shutil.rmtree(fakes.root / folder, ignore_errors=True)
+        code, outputs, _, text = plan(fakes, reviews=reviews, comments=comments)
+        assert code == 0, text
+        assert outputs["action"] == "fix"
+        rounds.append(outputs["round"])
+
+    assert rounds == ["2", "2"]
+
+
 def test_round_1_with_findings_asks_claude_to_fix(fakes):
     code, outputs, calls, text = plan(fakes)
 
@@ -170,6 +201,14 @@ def test_round_1_with_findings_asks_claude_to_fix(fakes):
     assert "tests/test_db.py, line 3" in findings
     assert "<!--" not in findings
     assert writes(calls) == []
+
+
+def test_plan_accepts_an_eleven_digit_pull_request_and_review(fakes):
+    code, outputs, _, text = plan(fakes, number=LONG_NUMBER)
+
+    assert code == 0, text
+    assert outputs["action"] == "fix"
+    assert outputs["pr_number"] == str(LONG_NUMBER)
 
 
 @pytest.mark.parametrize("auto_fix", [None, "false", "TRUE"])
@@ -248,12 +287,12 @@ def test_round_ignores_reviews_without_findings_later_reviews_and_others(fakes):
         review(100, OLDER_SHA),  # Codex, but no inline findings
         review(200, OLD_SHA, user="kimyag"),  # a person
         review(REVIEW_ID, SHA),
-        review(400, NEWER_SHA),  # later than this review
+        review(REVIEW_ID + 100, NEWER_SHA),  # later than this review
     ]
     comments = [
         comment(200, user="kimyag"),
         comment(REVIEW_ID),
-        comment(400),
+        comment(REVIEW_ID + 100),
     ]
 
     code, outputs, _, text = plan(fakes, reviews=reviews, comments=comments)
@@ -726,6 +765,7 @@ def test_queue_starts_nothing_when_no_issue_is_ready(fakes):
         ("Depends on: #5, #16\n", [5, 16]),
         ("**Depends on:** #4\n", [4]),
         ("Depends on: None\n", []),
+        ("## Depends on\n\n#12345678901, #5\n", [5, 12345678901]),
     ],
 )
 def test_parse_depends_reads_numbers_or_none(body, depends):

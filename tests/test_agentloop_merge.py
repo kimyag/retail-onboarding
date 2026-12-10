@@ -208,6 +208,20 @@ def test_merge_skips_held_pull_requests(fakes, pr_labels, issue_labels, reason):
     assert f"#{NUMBER}: not merged. {reason}" in text
 
 
+def test_merge_reads_the_labels_of_an_eleven_digit_issue(fakes):
+    # The issue comes from the branch name. If the number did not match, its labels
+    # would go unread and a held issue would merge.
+    long_issue = 12345678901
+    data = setup(pr=pull(ref=f"claude/issue-{long_issue}-notes"))
+    data[f"GET repos/{REPO}/issues/{long_issue}"] = {"labels": [{"name": "hold"}]}
+
+    code, _, calls, text = merge(fakes, data)
+
+    assert code == 0, text
+    assert merges(calls) == []
+    assert f"#{NUMBER}: not merged. Labeled hold." in text
+
+
 def test_merge_skips_a_draft(fakes):
     code, _, calls, text = merge(fakes, setup(pr=pull(draft=True)))
 
