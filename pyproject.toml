@@ -11,6 +11,9 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "jupyter>=1.1.1",
+    "jupytext>=1.19.8",
+    "matplotlib>=3.11.2",
     "pytest",
     "ruff",
 ]
