@@ -43,6 +43,9 @@ BRANCH_RE = re.compile(r"^claude/[A-Za-z0-9._/-]{1,200}$")
 MENTION_RE = re.compile(r"@(?=[A-Za-z0-9-])")
 # The queue never starts an issue with one of these labels.
 QUEUE_SKIP_LABELS = {"implement-ready", "needs-human", "manual"}
+# The repository is public, so anyone can open an issue. The queue starts only
+# issues opened by people with access to the repository.
+QUEUE_AUTHORS = {"OWNER", "MEMBER", "COLLABORATOR"}
 DEPENDS_HEADING_RE = re.compile(r"^#{1,6}[ \t]*depends on[ \t]*:?[ \t]*$", re.I)
 DEPENDS_LINE_RE = re.compile(
     r"^[ \t]*(?:\*\*)?depends on(?::\*\*|\*\*:|:)[ \t]*(.*)$", re.IGNORECASE
@@ -692,6 +695,9 @@ def cmd_queue():
     ready = []
     for issue in issues:
         number = issue["number"]
+        if issue.get("author_association") not in QUEUE_AUTHORS:
+            print(f"#{number}: skipped, not opened by the owner or a collaborator.")
+            continue
         skip = sorted(labels(issue) & QUEUE_SKIP_LABELS)
         if skip:
             print(f"#{number}: skipped, labeled {', '.join(skip)}.")

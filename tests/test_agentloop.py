@@ -436,7 +436,7 @@ ISSUES = f"GET repos/{REPO}/issues?state=open&per_page=100"
 PULLS = f"GET repos/{REPO}/pulls?state=open&per_page=100"
 
 
-def issue(number, depends="None", milestone=None, labels=(), body=None):
+def issue(number, depends="None", milestone=None, labels=(), body=None, author="OWNER"):
     if body is None:
         body = f"## Goal\n\nSomething.\n\n## Depends on\n\n{depends}\n"
     return {
@@ -444,6 +444,7 @@ def issue(number, depends="None", milestone=None, labels=(), body=None):
         "labels": [{"name": name} for name in labels],
         "milestone": {"number": milestone} if milestone else None,
         "body": body,
+        "author_association": author,
     }
 
 
@@ -521,6 +522,25 @@ def test_queue_never_starts_an_issue_labeled_needs_human_or_manual(fakes, label)
     assert code == 0, text
     assert f"#5: skipped, labeled {label}." in text
     assert labeled(calls) == started(6)
+
+
+@pytest.mark.parametrize("author", ["NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"])
+def test_queue_never_starts_an_issue_opened_by_someone_without_access(fakes, author):
+    issues = [issue(5, milestone=1, author=author), issue(6, milestone=1)]
+
+    code, _, calls, text = queue(fakes, issues)
+
+    assert code == 0, text
+    assert "#5: skipped, not opened by the owner or a collaborator." in text
+    assert labeled(calls) == started(6)
+
+
+@pytest.mark.parametrize("author", ["MEMBER", "COLLABORATOR"])
+def test_queue_starts_issues_opened_by_members_and_collaborators(fakes, author):
+    code, _, calls, text = queue(fakes, [issue(5, milestone=1, author=author)])
+
+    assert code == 0, text
+    assert labeled(calls) == started(5)
 
 
 def test_queue_starts_nothing_while_an_issue_has_implement_ready(fakes):

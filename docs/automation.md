@@ -64,7 +64,7 @@ Other rules of the loop:
 
 - It runs on every push to main (a merged pull request is one) and whenever an issue is closed, and only when the repository variable `AUTO_QUEUE` is `true`. It can also be started by hand with `gh workflow run queue.yml`.
 - It starts nothing while any issue has `implement-ready` or any `claude/` pull request is open, so one issue is in progress at a time.
-- Otherwise it looks at the open issues without `implement-ready`, `needs-human` or `manual`, and keeps those whose "Depends on" issues are all closed. It adds `implement-ready` to the first of them by milestone (milestone number order, issues without a milestone last), then by issue number.
+- Otherwise it looks at the open issues opened by the owner, a member or a collaborator, without `implement-ready`, `needs-human` or `manual`, and keeps those whose "Depends on" issues are all closed. The repository is public, so anyone can open an issue; the queue never starts one opened by someone without access, and the owner decides about those. It adds `implement-ready` to the first of them by milestone (milestone number order, issues without a milestone last), then by issue number.
 - It reads one line per issue: the only line under the "Depends on" heading of the Task template, or a line "Depends on: ...". The line must be "None" or issue numbers only, such as "#5, #16". An issue whose line is missing, says anything else, or names an issue that does not exist is skipped, with a warning in the run log. The log lists every issue it looked at and why it was or was not started.
 - It adds the label with `AGENT_PAT`, from the `agents` environment, because a label added with the workflow's own token would not start `claude-implement.yml`. Like the publish jobs, it runs only the loop script from main. It runs on push and issue events rather than on the pull request event, because a pull request event runs on the pull request's merge ref, which the environment refuses.
 - A merge that closes an issue sends both a push and an issue event. Queue runs go one at a time, so the second run sees the label the first one added.
@@ -127,7 +127,7 @@ Do these once, in this order. The automation needs two secrets and nothing else,
 
 ## What cleans up after itself
 
-- **Labels.** The publish job removes `implement-ready` when it opens the pull request. If a run fails or changes nothing, the report job removes it, adds `needs-human` and comments on the issue. The queue adds `implement-ready` to the next issue. `needs-human` stays until you remove it.
+- **Labels.** The publish job removes `implement-ready` when it opens the pull request. If a run fails or changes nothing, the report job removes it, adds `needs-human` and comments on the issue. Nothing new starts until the next merge, closed issue or `gh workflow run queue.yml`. `needs-human` stays until you remove it.
 - **Issues and branches.** Merging a pull request closes its issue ("Closes #n") and deletes its `claude/` branch (setup step 11).
 - **Runner files.** Every job runs on a fresh GitHub runner, which is thrown away with the checkout, the task files and Claude's working files when the job ends.
 - **Artifacts and logs.** The patch and review-pointer artifacts expire after 7 days. Run logs follow the repository's retention setting, 90 days by default.
