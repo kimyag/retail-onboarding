@@ -455,3 +455,43 @@ def test_a_non_finite_raw_total_fails_the_check_instead_of_crashing(tmp_path):
 
     assert "error" not in result, result
     assert "unit_totals" in failed(result)
+
+
+@pytest.mark.parametrize(
+    "column, factor, original, stored, change",
+    [
+        ("units_sold", 0.01, 155, 2, -153),
+        ("units_sold", 0.5, 3, 2, -1),
+        ("units_returned", 0.5, 3, 2, 1),
+    ],
+)
+def test_integer_scaling_logs_the_stored_change_and_reconciles(
+    tmp_path, column, factor, original, stored, change
+):
+    import copy
+
+    plan = copy.deepcopy(PLAN)
+    columns = plan["tables"]["sales_daily"]["columns"]
+    columns.pop("units_sold")
+    columns[column] = {"from": "units", "type": "integer"}
+    plan["fixes"] = [{
+        "id": "scale", "type": "scale_value", "column": column,
+        "factor": factor, "where": "store_id = '1'", "reason": "scale",
+        "check": "find_spikes",
+    }]
+    sales = (
+        "day,shop,item,units\n"
+        f"2024-02-01,1,a,{original}\n"
+        "2024-02-01,2,b,10\n"
+    )
+    out = make_clean(tmp_path, plan, sales)
+    values = duckdb.sql(
+        f"SELECT {column} FROM '{out}/sales_daily.parquet' ORDER BY store_id"
+    ).fetchall()
+    with open(out / "cleaning_log.csv", newline="") as file:
+        log = list(csv.DictReader(file))
+    assert values == [(stored,), (10,)]
+    assert float(log[0]["units_changed"]) == change
+    result = validate_clean(str(out))
+    assert result["passed"], result
+    assert next(c for c in result["checks"] if c["name"] == "unit_totals")["passed"]

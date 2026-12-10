@@ -62,7 +62,9 @@ def check_filter(connection, where: str, fix_id: str) -> str:
     return condition
 
 
-def _exact_sum(connection, expression: str, condition: str, params, fix_id) -> float:
+def _exact_sum(
+    connection, expression: str, condition: str, params, fix_id, source=_TABLE
+) -> float:
     """The exact sum of expression over the rows that match condition.
 
     Raise PlanError when one of the values is NaN or infinite: the units a fix
@@ -72,7 +74,7 @@ def _exact_sum(connection, expression: str, condition: str, params, fix_id) -> f
     total, bad = connection.execute(
         f"SELECT CAST(coalesce(sum(CASE WHEN isfinite(x) THEN CAST(x AS {_EXACT}) "
         f"END), 0) AS DOUBLE), count(*) FILTER (WHERE NOT isfinite(x)) "
-        f"FROM (SELECT {expression} AS x FROM {_TABLE} WHERE {condition})",
+        f"FROM (SELECT {expression} AS x FROM {source} WHERE {condition})",
         params,
     ).fetchone()
     if bad:
@@ -197,15 +199,6 @@ def _unit_effect(connection, fix: dict, condition: str) -> tuple[float, float]:
     if kind == "drop_duplicates":
         rows = _duplicates(fix, condition)
         return _exact_sum(connection, UNITS, rows, [], fix_id), 0.0
-    if kind == "scale_value":
-        column = quote(fix["column"])
-        # The same product as the UPDATE. Returned units count against the units,
-        # so scaling units_returned changes them the other way.
-        sign = "-" if fix["column"] == "units_returned" else ""
-        delta = f"{sign}(CAST({column} * ? AS DOUBLE) - {column})"
-        rows = f"{condition} AND {column} IS NOT NULL"
-        factor = [float(fix["factor"])]
-        return 0.0, _exact_sum(connection, delta, rows, factor, fix_id)
     return 0.0, 0.0
 
 
@@ -220,6 +213,25 @@ _APPLY = {
     "drop_rows": _drop_rows,
 }
 assert set(_APPLY) == set(FIX_TYPES)
+
+
+
+def _scale_with_effect(connection, fix: dict, condition: str) -> tuple[int, float]:
+    """Compare the targeted values before and after DuckDB stores the update."""
+    column = quote(fix["column"])
+    target = f"{condition} AND {column} IS NOT NULL"
+    # Check targeted values before the update; non-finite changes cannot be logged.
+    _exact_sum(connection, column, target, [], fix["id"])
+    connection.execute(
+        f"CREATE OR REPLACE TEMP TABLE scale_before AS "
+        f"SELECT {_ROW}, {column} AS value FROM {_TABLE} WHERE {target}"
+    )
+    affected = _scale_value(connection, fix, condition)
+    sign = "-" if fix["column"] == "units_returned" else ""
+    source = f"{_TABLE} s JOIN scale_before b ON s.{_ROW} = b.{_ROW}"
+    delta = f"{sign}(CAST(s.{column} AS DOUBLE) - CAST(b.value AS DOUBLE))"
+    changed = _exact_sum(connection, delta, "true", [], fix["id"], source)
+    return affected, changed
 
 
 def apply_fixes(
@@ -256,8 +268,12 @@ def apply_fixes(
     for fix in fixes:
         condition = check_filter(connection, fix.get("where", "true"), fix["id"])
         try:
-            removed, changed = _unit_effect(connection, fix, condition)
-            affected = _APPLY[fix["type"]](connection, fix, condition)
+            if fix["type"] == "scale_value":
+                removed = 0.0
+                affected, changed = _scale_with_effect(connection, fix, condition)
+            else:
+                removed, changed = _unit_effect(connection, fix, condition)
+                affected = _APPLY[fix["type"]](connection, fix, condition)
         except duckdb.Error as error:
             raise PlanError(f"fixes {fix['id']}: {error}") from error
         log.append(
