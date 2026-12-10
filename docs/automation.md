@@ -92,7 +92,7 @@ The jobs are split by what they may do. The jobs that run Claude hold the Claude
 | `tests/conftest.py` | The fake `gh` (pages of 100 items) and fake `uv` the tests above use |
 | `.github/ISSUE_TEMPLATE/task.md` | The Task issue template |
 | `AGENTS.md` | Commands, rules for Claude, and the review guidelines for Codex |
-| `CLAUDE.md` | Pointers for Claude |
+| `CLAUDE.md` | Pointers for Claude, and the owner's working rules for local Claude Code sessions |
 
 ## One-time setup
 

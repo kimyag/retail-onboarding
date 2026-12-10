@@ -193,7 +193,7 @@ The main Claude Code session runs the skill and acts as the orchestrator: it sta
 retail-onboarding/
   README.md
   AGENTS.md                  # rules for Claude, review guidelines for Codex
-  CLAUDE.md                  # pointers for Claude
+  CLAUDE.md                  # pointers for Claude, and working rules for local sessions
   .mcp.json                  # registers the MCP server for Claude Code
   pyproject.toml
   docs/
@@ -283,7 +283,7 @@ Each issue has six parts: the goal in one sentence, a link to the doc section it
 | File | Read by | Contains |
 | --- | --- | --- |
 | AGENTS.md | Claude, Codex | Commands, the project rules, the rules for implementing an issue and fixing a review, and the review guidelines Codex follows |
-| CLAUDE.md | Claude | Pointers to AGENTS.md, the project document and docs/automation.md |
+| CLAUDE.md | Claude | Pointers to AGENTS.md, the project document and docs/automation.md, and the owner's working rules for local Claude Code sessions |
 
 ### Setup rules
 
