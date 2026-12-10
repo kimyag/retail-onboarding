@@ -190,9 +190,10 @@ def _drop_rows(connection, fix: dict, condition: str) -> int:
 
 
 def _unit_effect(connection, fix: dict, condition: str) -> tuple[float, float]:
-    """(units_removed, units_changed) for a fix, from the rows it targets, before
-    it runs. Only drop_duplicates and drop_rows remove units and only scale_value
-    changes them, so every other fix logs 0."""
+    """(units_removed, units_changed) for a fix other than scale_value, from the
+    rows it targets, before it runs. Only drop_duplicates and drop_rows remove
+    units, so every other fix logs 0. scale_value logs the change as stored, in
+    _scale_with_effect."""
     kind, fix_id = fix["type"], fix["id"]
     if kind == "drop_rows":
         return _exact_sum(connection, UNITS, condition, [], fix_id), 0.0
