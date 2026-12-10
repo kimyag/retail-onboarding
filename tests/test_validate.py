@@ -474,6 +474,9 @@ def test_a_non_finite_raw_total_fails_the_check_instead_of_crashing(tmp_path):
     "column, factor, original, stored, change",
     [
         ("units_sold", 0.01, 155, 2, -153),
+        # A ×100 fault: 700 * 0.01 is 7.000000000000001 in floating point, but the
+        # stored integer is 7 and the logged change exactly -693.
+        ("units_sold", 0.01, 700, 7, -693),
         ("units_sold", 0.5, 3, 2, -1),
         ("units_returned", 0.5, 3, 2, 1),
     ],
