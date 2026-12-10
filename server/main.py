@@ -3,7 +3,7 @@
 from mcp.server.fastmcp import FastMCP
 
 from server import __version__
-from server.tools import checks, facts
+from server.tools import actions, checks, facts
 
 mcp = FastMCP("retail-onboarding")
 
@@ -25,6 +25,7 @@ mcp.tool()(checks.find_stockout_candidates)
 mcp.tool()(checks.find_spikes)
 mcp.tool()(checks.check_join_coverage)
 mcp.tool()(checks.check_units)
+mcp.tool()(actions.apply_plan)
 
 
 if __name__ == "__main__":

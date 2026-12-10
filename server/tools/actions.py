@@ -1,1 +1,167 @@
-"""Tools for applying and validating cleaning plans."""
+"""Tools for applying and validating cleaning plans.
+
+apply_plan applies only the column mapping. It reads the raw folder through
+DuckDB and never writes there: output goes under runs/. A bad plan or path gives
+{"error": message}.
+"""
+
+import shutil
+from pathlib import Path
+
+import duckdb
+
+from server.db import _GLOB_ESCAPES
+from server.plan import (
+    FALSE_BY_DEFAULT,
+    STANDARD_TABLES,
+    PlanError,
+    load_plan,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+RUNS_DIR = REPO_ROOT / "runs"
+_SQL_TYPES = {
+    "string": "VARCHAR",
+    "integer": "BIGINT",
+    "double": "DOUBLE",
+    "boolean": "BOOLEAN",
+    "date": "DATE",
+}
+
+
+def _quote(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _literal(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
+def _expression(table: str, column: str, spec: dict | None) -> str:
+    standard = STANDARD_TABLES[table][column]
+    if spec is None:
+        if column in FALSE_BY_DEFAULT:
+            return "false"
+        return f"CAST(NULL AS {_SQL_TYPES[standard]})"
+    source = f"CAST({_quote(spec['from'])} AS VARCHAR)"
+    col_type = spec.get("type", standard)
+    if col_type == "date":
+        if "format" in spec:
+            return f"CAST(strptime({source}, {_literal(spec['format'])}) AS DATE)"
+        return f"CAST({source} AS DATE)"
+    expression = f"CAST({source} AS {_SQL_TYPES[col_type]})"
+    if "multiply" in spec:
+        expression = f"({expression} * {float(spec['multiply'])!r})"
+        if col_type == "integer":
+            expression = f"CAST(round{expression} AS BIGINT)"
+    return expression
+
+
+def _resolve_raw_dir(plan: dict) -> Path:
+    raw_dir = Path(plan["raw_dir"])
+    if not raw_dir.is_absolute():
+        raw_dir = REPO_ROOT / raw_dir
+    if not raw_dir.is_dir():
+        raise PlanError(f"raw_dir is not a folder: {raw_dir}")
+    return raw_dir.resolve()
+
+
+def _resolve_output(output_dir, raw_dir: Path, runs_dir: Path) -> Path:
+    out = Path(output_dir)
+    if not out.is_absolute():
+        out = Path.cwd() / out
+    out = out.resolve()
+    runs = runs_dir.resolve()
+    if out == runs or runs not in out.parents:
+        raise PlanError(f"output_dir must be a folder under {runs}, not {out}")
+    if out == raw_dir or raw_dir in out.parents or out in raw_dir.parents:
+        raise PlanError("output_dir must not overlap the raw data folder")
+    return out
+
+
+def apply_plan(plan_path: str, output_dir: str) -> dict:
+    """Apply the column mapping of a cleaning plan; output_dir must be under runs/.
+
+    See apply_plan_in for what it writes.
+    """
+    return apply_plan_in(plan_path, output_dir, RUNS_DIR)
+
+
+def apply_plan_in(plan_path: str, output_dir: str, runs_dir: str | Path) -> dict:
+    """Apply the column mapping of a cleaning plan and write the standard tables.
+
+    Writes sales_daily, product, store and calendar as Parquet files in
+    output_dir, a copy of the plan as cleaning_plan.yaml, and the raw files the
+    plan does not use, unchanged, in output_dir/extras/. Fixes and options are
+    not applied here. output_dir must be under runs/.
+    """
+    try:
+        plan = load_plan(plan_path)
+        raw_dir = _resolve_raw_dir(plan)
+        out = _resolve_output(output_dir, raw_dir, Path(runs_dir))
+        for name, file in plan["sources"].items():
+            if not (raw_dir / file).is_file():
+                raise PlanError(f"sources.{name}: {file} is not in {raw_dir}")
+        return _apply(plan, Path(plan_path), raw_dir, out)
+    except PlanError as error:
+        return {"error": str(error)}
+    except duckdb.Error as error:
+        return {"error": f"Could not apply the mapping: {error}"}
+
+
+def _apply(plan: dict, plan_path: Path, raw_dir: Path, out: Path) -> dict:
+    out.mkdir(parents=True, exist_ok=True)
+    connection = duckdb.connect(config={"temp_directory": ""})
+    try:
+        rows = {}
+        for table, columns in STANDARD_TABLES.items():
+            spec = plan["tables"].get(table)
+            target = out / f"{table}.parquet"
+            if spec is None:
+                select = ", ".join(
+                    f"{_expression(table, c, None)} AS {_quote(c)}" for c in columns
+                )
+                query = f"SELECT {select} WHERE false"
+            else:
+                path = str(raw_dir / plan["sources"][spec["source"]])
+                reader = (
+                    connection.read_csv(path.translate(_GLOB_ESCAPES), all_varchar=True)
+                    if path.lower().endswith(".csv")
+                    else connection.read_parquet(path.translate(_GLOB_ESCAPES))
+                )
+                available = reader.columns
+                for column, col in spec["columns"].items():
+                    if col["from"] not in available:
+                        raise PlanError(
+                            f"tables.{table}.columns.{column}.from: "
+                            f"{col['from']!r} is not in {Path(path).name}. "
+                            f"Columns: {available}"
+                        )
+                select = ", ".join(
+                    f"{_expression(table, c, spec['columns'].get(c))} AS {_quote(c)}"
+                    for c in columns
+                )
+                reader.create_view("source_view", replace=True)
+                query = f"SELECT {select} FROM source_view"
+            try:
+                connection.execute(
+                    f"COPY ({query}) TO {_literal(str(target))} (FORMAT parquet)"
+                ).fetchall()
+            except duckdb.ConversionException as error:
+                raise PlanError(f"Table {table}: a value does not convert: {error}")
+            rows[table] = connection.execute(
+                f"SELECT count(*) FROM read_parquet({_literal(str(target))})"
+            ).fetchall()[0][0]
+    finally:
+        connection.close()
+
+    if plan_path.resolve() != (out / "cleaning_plan.yaml").resolve():
+        shutil.copy2(plan_path, out / "cleaning_plan.yaml")
+    used = set(plan["sources"][t["source"]] for t in plan["tables"].values())
+    extras = []
+    for path in sorted(raw_dir.iterdir()):
+        if path.is_file() and path.name not in used:
+            (out / "extras").mkdir(exist_ok=True)
+            shutil.copy2(path, out / "extras" / path.name)
+            extras.append(path.name)
+    return {"output_dir": str(out), "rows": rows, "extras": extras}
