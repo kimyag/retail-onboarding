@@ -21,6 +21,8 @@ mcp.tool()(facts.run_sql)
 mcp.tool()(checks.check_duplicates)
 mcp.tool()(checks.find_negative_sales)
 mcp.tool()(checks.find_store_gaps)
+mcp.tool()(checks.find_stockout_candidates)
+mcp.tool()(checks.find_spikes)
 mcp.tool()(checks.check_join_coverage)
 mcp.tool()(checks.check_units)
 

@@ -141,6 +141,75 @@ def test_checks_are_registered():
         "find_store_gaps",
         "check_join_coverage",
         "check_units",
+        "find_stockout_candidates",
+        "find_spikes",
     }
     assert names <= set(tools)
     assert "connection" not in tools["check_units"].inputSchema["properties"]
+
+
+@pytest.fixture
+def series(tmp_path, monkeypatch):
+    def days(start, n):
+        return [f"2024-01-{d:02d}" for d in range(start, start + n)]
+
+    lines = ["store,item,day,units"]
+    # steady: sells 5 a day for 20 days
+    lines += [f"1,steady,{d},5" for d in days(1, 20)]
+    # gap: sells 5 a day, then nothing for days 8..16 (9 days, missing rows)
+    lines += [f"1,gap,{d},5" for d in days(1, 7) + days(17, 4)]
+    # zero rows rather than missing rows, and a x100 value
+    lines += [f"1,zeros,{d},0" for d in days(8, 8)]
+    lines += [f"1,zeros,{d},4" for d in days(1, 7) + days(16, 5)]
+    # slow seller: 1 unit every 10 days, below min_daily_sales
+    lines += ["1,slow,2024-01-01,1", "1,slow,2024-01-30,1"]
+    # late launch: first sale on day 25, nothing before
+    lines += [f"1,late,{d},5" for d in days(25, 5)]
+    # spike
+    lines += [f"2,spiky,{d},3" for d in days(1, 6)] + ["2,spiky,2024-01-07,300"]
+    write(tmp_path, "daily.csv", "\n".join(lines) + "\n")
+    monkeypatch.setenv("RAW_DATA_DIR", str(tmp_path))
+    return tmp_path
+
+
+def stockouts(**kw):
+    return checks.find_stockout_candidates(
+        "daily", "store", "item", "day", "units", **kw
+    )
+
+
+def test_find_stockout_candidates(series):
+    result = stockouts()
+    check_core(series, result, 2)
+    by_item = {r["item"]: r for r in result["sample_rows"]}
+    assert set(by_item) == {"gap", "zeros"}
+    assert by_item["gap"]["run_start"] == "2024-01-08"
+    assert by_item["gap"]["run_end"] == "2024-01-16"
+    assert by_item["gap"]["zero_days"] == 9
+    assert by_item["gap"]["normal_daily_sales"] == pytest.approx(55 / 20)
+    assert by_item["zeros"]["zero_days"] == 8
+    assert result["pairs_with_runs"] == 2
+
+
+def test_stockout_ignores_steady_slow_and_late_items(series):
+    result = stockouts(min_zero_days=3)
+    items = {r["item"] for r in result["sample_rows"]}
+    assert items == {"gap", "zeros"}
+    assert not items & {"steady", "slow", "late"}
+    low = stockouts(min_daily_sales=0.0)
+    assert "slow" in {r["item"] for r in low["sample_rows"]}
+    assert "late" not in {r["item"] for r in low["sample_rows"]}
+    check_core(series, stockouts(min_zero_days=100), 0)
+    assert "error" in stockouts(min_zero_days=-1)
+    assert "error" in stockouts(min_daily_sales=-1)
+
+
+def test_find_spikes(series):
+    result = checks.find_spikes("daily", ["store", "item"], "units")
+    check_core(series, result, 1)
+    row = result["sample_rows"][0]
+    assert row["item"] == "spiky" and row["units"] == 300
+    assert row["group_median"] == 3 and row["times_median"] == 100
+    check_core(series, checks.find_spikes("daily", ["item"], "units", 1000), 0)
+    assert "error" in checks.find_spikes("daily", [], "units")
+    assert "error" in checks.find_spikes("daily", ["item"], "units", 0)
