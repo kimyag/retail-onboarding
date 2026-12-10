@@ -47,9 +47,9 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 NUMBER_RE = re.compile(r"^[0-9]{1,10}$")
 BRANCH_RE = re.compile(r"^claude/[A-Za-z0-9._/-]{1,200}$")
 MENTION_RE = re.compile(r"@(?=[A-Za-z0-9-])")
-# The queue never starts an issue with one of these labels. It adds hold itself to
-# the next phase when it cannot pause (pause_failed).
-QUEUE_SKIP_LABELS = {"implement-ready", "needs-human", "manual", "hold"}
+# The queue never starts an issue with one of these labels. It adds manual itself
+# to the next phase when it cannot pause (pause_failed).
+QUEUE_SKIP_LABELS = {"implement-ready", "needs-human", "manual"}
 # The repository is public, so anyone can open an issue. The queue starts only
 # issues opened by people with access to the repository.
 QUEUE_AUTHORS = {"OWNER", "MEMBER", "COLLABORATOR"}
@@ -787,25 +787,31 @@ def milestone_number(issue):
     return (issue.get("milestone") or {}).get("number")
 
 
-def hold_next_phase(repo, open_issues, done):
-    """Add hold to the open issues of the first milestone after the one numbered done
-    that has open issues. Returns (held, not held), as issue numbers.
+def mark_next_phase_manual(repo, open_issues, done):
+    """Add manual to the open issues of the first milestone after the one numbered
+    done that has open issues. Returns (marked, not marked, already manual), as issue
+    numbers. An issue that already has manual is left alone, so the owner can remove
+    manual from exactly the issues the queue marked.
 
     Uses the workflow's own token: AGENT_PAT may be what is broken.
     """
     later = [n for i in open_issues if (n := milestone_number(i)) and n > done]
-    held, failed = [], []
+    marked, failed, already = [], [], []
     for issue in open_issues:
         if not later or milestone_number(issue) != min(later):
             continue
+        if any(label["name"] == "manual" for label in issue.get("labels") or []):
+            already.append(issue["number"])
+            continue
         result = run(
             ["gh", "api", "--method", "POST"]
-            + [f"repos/{repo}/issues/{issue['number']}/labels", "-f", "labels[]=hold"],
+            + [f"repos/{repo}/issues/{issue['number']}/labels"]
+            + ["-f", "labels[]=manual"],
             check=False,
             extra_env={"GH_TOKEN": env("BOT_TOKEN")},
         )
-        (held if result.returncode == 0 else failed).append(issue["number"])
-    return held, failed
+        (marked if result.returncode == 0 else failed).append(issue["number"])
+    return marked, failed, already
 
 
 def numbers(items):
@@ -814,19 +820,22 @@ def numbers(items):
 
 def pause_failed(repo, milestone, target, open_issues, stderr):
     """AUTO_QUEUE could not be set to false, so the queue cannot pause. Fail closed:
-    hold the next phase, say why on the phase's last pull request, and fail the job.
+    mark the next phase manual, say why on the phase's last pull request, and fail
+    the job.
 
-    A failed hold does not stop the comment, and nothing here lets the job pass.
+    A failed label does not stop the comment, and nothing here lets the job pass.
     """
     errors = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
     reason = sanitize(errors[-1] if errors else "no error message", 300)
     reason = reason.replace("`", "'")
-    held, failed = hold_next_phase(repo, open_issues, milestone["number"])
+    marked, failed, already = mark_next_phase_manual(
+        repo, open_issues, milestone["number"]
+    )
     report = [f"Could not set AUTO_QUEUE to false: {reason}."]
-    if held:
-        report.append(f"Added hold to {numbers(held)}.")
+    if marked:
+        report.append(f"Added manual to {numbers(marked)}.")
     if failed:
-        report.append(f"Could not add hold to {numbers(failed)}.")
+        report.append(f"Could not add manual to {numbers(failed)}.")
 
     marker = PAUSE_FAILED_MARKER.format(milestone["number"])
     if has_marker(repo, target, marker):
@@ -836,24 +845,26 @@ def pause_failed(repo, milestone, target, open_issues, stderr):
         f"The queue could not pause after {milestone['title']}: setting AUTO_QUEUE"
         f" to false failed with `{reason}`."
     ]
-    if held:
+    if marked:
         lines.append(
-            f"So that nothing in the next phase starts, it added `hold` to"
-            f" {numbers(held)}."
+            "So that nothing in the next phase starts, it added `manual` to"
+            f" {numbers(marked)}."
         )
-    elif not failed:
-        lines.append("No later phase has open issues, so nothing was held.")
+    elif not failed and not already:
+        lines.append("No later phase has open issues, so no issue was marked.")
     if failed:
-        lines.append(f"It could not add `hold` to {numbers(failed)}: add it by hand.")
+        lines.append(f"It could not add `manual` to {numbers(failed)}: add it by hand.")
+    if already:
+        lines.append(f"{numbers(already)} already had `manual` and keep it.")
     lines.append(
         'To fix it, give AGENT_PAT "Variables: Read and write" and run'
         " `gh workflow run queue.yml`: the queue then pauses as usual. Until then,"
         " every queue run fails."
     )
-    if held or failed:
+    if marked or failed:
         lines.append(
-            f"To continue after your review, remove `hold` from"
-            f" {numbers(held + failed)}, set AUTO_QUEUE to true and run"
+            "To continue after your review, remove `manual` from exactly"
+            f" {numbers(marked + failed)}, set AUTO_QUEUE to true and run"
             " `gh workflow run queue.yml`."
         )
     posted = run(
