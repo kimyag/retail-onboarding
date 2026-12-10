@@ -158,6 +158,31 @@ def test_missing_log_entries_fail_log_check(clean):
     assert {x["fix_id"] for x in check["samples"]} == {"grams", "returns"}
 
 
+def test_changed_reason_or_source_check_fails_log_check(clean):
+    log = clean / "cleaning_log.csv"
+    log.write_text(log.read_text().replace("exact repeat", "").replace(
+        "find_spikes", "other_check"))
+    result = validate_clean(str(clean))
+    assert failed(result) == {"log_matches_plan"}
+    check = result["checks"][-1]
+    assert {s["fix_id"] for s in check["samples"]} >= {"dupes", "grams"}
+
+
+def test_removed_log_columns_fail_log_check(clean):
+    log = clean / "cleaning_log.csv"
+    rows = [line.split(",")[:3] for line in log.read_text().splitlines()]
+    log.write_text("\n".join(",".join(r) for r in rows) + "\n")
+    check = validate_clean(str(clean))["checks"][-1]
+    assert not check["passed"]
+    assert {s["column"] for s in check["samples"]} == {"reason", "source_check"}
+
+
+def test_log_check_sql_is_executable(clean):
+    check = validate_clean(str(clean))["checks"][-1]
+    rerun = duckdb.connect().execute(check["sql"]).fetchall()
+    assert rerun == []
+
+
 def test_row_counts_are_compared_exactly():
     big = 1_000_000_000
     assert not _figures("row_counts", big, big - 1, "", exact=True)["passed"]

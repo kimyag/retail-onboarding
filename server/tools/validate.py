@@ -94,29 +94,62 @@ def _read_log(path: Path) -> list[dict]:
         return list(csv.DictReader(file))
 
 
-def _log_key(entry: dict) -> tuple:
-    return (entry["fix_id"], entry["type"], int(entry["rows_affected"]))
+LOG_FIELDS = ["fix_id", "type", "rows_affected", "reason", "source_check"]
+_NORMAL = (
+    "SELECT coalesce(fix_id, '') AS fix_id, coalesce(type, '') AS type, "
+    "TRY_CAST(rows_affected AS BIGINT) AS rows_affected, "
+    "coalesce(reason, '') AS reason, coalesce(source_check, '') AS source_check"
+)
 
 
-def _log_check(replayed: list[dict], recorded: list[dict]) -> dict:
-    """Pass when the recorded log holds exactly the entries the replay made."""
-    expected = [_log_key(e) for e in replayed]
-    actual = [_log_key(e) for e in recorded]
-    missing = [k for k in expected if k not in actual]
-    extra = [k for k in actual if k not in expected]
-    samples = [
-        {"problem": problem, "fix_id": k[0], "type": k[1], "rows_affected": k[2]}
-        for problem, keys in (("missing from log", missing), ("not in plan", extra))
-        for k in keys
-    ][:SAMPLE_LIMIT]
-    count = len(missing) + len(extra)
-    return {
-        "name": "log_matches_plan",
-        "passed": count == 0,
-        "count": count,
-        "samples": samples,
-        "sql": "replay of the plan's fixes on the mapped raw sales_daily",
-    }
+def _log_columns(path: Path) -> list[str]:
+    with open(path, newline="", encoding="utf-8") as file:
+        return next(csv.reader(file), [])
+
+
+def _log_sql(replayed: list[dict], path: Path) -> str:
+    """The query that lists replayed entries the log lacks, and logged entries
+    the replay did not make, comparing all five log fields."""
+    names = ", ".join(LOG_FIELDS)
+    rows = ", ".join(
+        "(" + ", ".join(_literal(str(e.get(f) or "")) for f in LOG_FIELDS) + ")"
+        for e in replayed
+    )
+    nulls = ", ".join(["NULL"] * len(LOG_FIELDS))
+    values = f"VALUES {rows}" if rows else f"SELECT {nulls} WHERE false"
+    return (
+        f"WITH replayed AS ({_NORMAL} FROM ({values}) AS r({names})), "
+        f"recorded AS ({_NORMAL} FROM read_csv({_literal(str(path))}, "
+        f"all_varchar = true)) "
+        f"SELECT 'missing from log' AS problem, * FROM "
+        f"(SELECT * FROM replayed EXCEPT SELECT * FROM recorded) "
+        f"UNION ALL SELECT 'not in plan' AS problem, * FROM "
+        f"(SELECT * FROM recorded EXCEPT SELECT * FROM replayed)"
+    )
+
+
+def _log_check(replayed: list[dict], path: Path) -> dict:
+    """Pass when the recorded log holds exactly the entries the replay made,
+    with the same reason and source check."""
+    sql = _log_sql(replayed, path)
+    absent = [f for f in LOG_FIELDS if f not in _log_columns(path)]
+    if absent:
+        return {
+            "name": "log_matches_plan",
+            "passed": False,
+            "count": len(absent),
+            "samples": [
+                {"problem": "column missing from log", "column": c} for c in absent
+            ][:SAMPLE_LIMIT],
+            "sql": sql,
+        }
+    connection = duckdb.connect(config={"temp_directory": ""})
+    try:
+        return _result(
+            connection, "log_matches_plan", f"SELECT count(*) FROM ({sql})", sql
+        )
+    finally:
+        connection.close()
 
 
 def _raw_figures(plan: dict, raw_dir: Path) -> tuple[int, float, list[dict]]:
@@ -201,5 +234,5 @@ def validate_clean(output_dir: str) -> dict:
             f"SELECT sum({UNITS}) FROM {sales}",
         )
     )
-    checks.append(_log_check(replayed, log))
+    checks.append(_log_check(replayed, out / "cleaning_log.csv"))
     return {"passed": all(c["passed"] for c in checks), "checks": checks}
