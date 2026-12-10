@@ -99,6 +99,10 @@ def review(review_id, commit, user=CODEX, body="Review"):
     return {"id": review_id, "user": {"login": user}, "commit_id": commit, "body": body}
 
 
+WORKFLOW_TOKEN = "workflow-token"
+FIX_WORKFLOW = SCRIPT.parents[1] / "workflows" / "claude-fix.yml"
+
+
 def plan(
     fakes,
     *,
@@ -145,6 +149,7 @@ def plan(
         "RUN_HEAD_SHA": run_sha,
         "RUN_HEAD_BRANCH": run_branch,
         "OUT_DIR": str(fakes.root / "fix-input"),
+        "GH_TOKEN": WORKFLOW_TOKEN,  # the plan job's github.token
     }
     if auto_fix is not None:
         env["AUTO_FIX"] = auto_fix
@@ -193,13 +198,30 @@ def test_round_3_adds_needs_human_and_does_not_fix(fakes):
     reviews = [review(100, OLDER_SHA), review(200, OLD_SHA), review(REVIEW_ID, SHA)]
     comments = [comment(100), comment(200), comment(REVIEW_ID)]
 
-    _, _, calls, _ = plan(fakes, reviews=reviews, comments=comments)
+    _, _, calls, text = plan(fakes, reviews=reviews, comments=comments)
 
-    assert [(c["method"], c["path"]) for c in writes(calls)] == [
-        ("POST", f"repos/{REPO}/issues/7/labels")
-    ]
-    assert "labels[]=needs-human" in writes(calls)[0]["args"]
+    label, note = writes(calls)
+    assert (label["method"], label["path"]) == ("POST", f"repos/{REPO}/issues/7/labels")
+    assert "labels[]=needs-human" in label["args"]
+    assert (note["method"], note["path"]) == ("POST", f"repos/{REPO}/issues/7/comments")
+    message = "Codex still found problems after 3 rounds. A human needs to look."
+    assert note["args"][-1] == f"body={message}"
+    # Both use the job's own token, so they come from github-actions[bot] and the
+    # comment notifies the owner.
+    assert label["token"] == note["token"] == WORKFLOW_TOKEN
+    assert "Added needs-human and a comment; the loop stops." in text
     assert not (fakes.root / "fix-input").exists()
+
+
+def test_the_plan_job_posts_with_the_workflow_token_never_agent_pat():
+    workflow = FIX_WORKFLOW.read_text()
+    plan_job = workflow[workflow.index("\n  plan:\n") : workflow.index("\n  fix:\n")]
+
+    assert "AGENT_PAT" not in plan_job
+    assert "agentloop.py plan-fix" in plan_job
+    tokens = [line.strip() for line in plan_job.splitlines() if "GH_TOKEN:" in line]
+    assert tokens and set(tokens) == {"GH_TOKEN: ${{ github.token }}"}
+    assert "issues: write" in plan_job
 
 
 def test_two_codex_reviews_of_one_commit_count_once(fakes):

@@ -28,6 +28,10 @@ from pathlib import Path
 CODEX_BOT = "chatgpt-codex-connector[bot]"
 BRANCH_PREFIX = "claude/"
 LAST_FIX_ROUND = 2  # rounds 1 and 2 are fixed; round 3 stops the loop
+GIVE_UP_MESSAGE = (
+    f"Codex still found problems after {LAST_FIX_ROUND + 1} rounds. "
+    "A human needs to look."
+)
 CHECK_TIMEOUT = 900
 TASK_DIR = "_task"  # the task files and Claude's summary; never committed or dropped
 MAX_DROPPED = 50  # dropped files listed in a pull request body
@@ -380,6 +384,10 @@ def plan_fix():
     set_output("round", round_)
 
     if round_ > LAST_FIX_ROUND:
+        # GH_TOKEN is the workflow's own token here (claude-fix.yml, job plan), so both
+        # come from github-actions[bot]. The comment is what notifies the owner: adding
+        # a label alone notifies no one. The label goes first, so the loop stops even
+        # if the comment fails.
         gh_json(
             "api",
             "--method",
@@ -388,7 +396,18 @@ def plan_fix():
             "-f",
             "labels[]=needs-human",
         )
-        notice(f"Round {round_} still has findings. Added needs-human; the loop stops.")
+        gh_json(
+            "api",
+            "--method",
+            "POST",
+            f"repos/{repo}/issues/{pr_number}/comments",
+            "-f",
+            f"body={GIVE_UP_MESSAGE}",
+        )
+        notice(
+            f"Round {round_} still has findings. Added needs-human and a comment;"
+            " the loop stops."
+        )
         return "needs-human"
     if env("AUTO_FIX", "") != "true":
         notice(f"Round {round_}: AUTO_FIX is not \"true\", so Claude does not fix it.")
