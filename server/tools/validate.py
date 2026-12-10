@@ -114,6 +114,8 @@ def _read_log(path: Path) -> list[dict]:
         for column, convert in _LOG_NUMBERS.items():
             try:
                 row[column] = convert(row[column])
+                if not math.isfinite(row[column]):
+                    raise ValueError(row[column])
             except (TypeError, ValueError):
                 raise PlanError(
                     f"cleaning_log.csv line {number}: {column} must be a number, "

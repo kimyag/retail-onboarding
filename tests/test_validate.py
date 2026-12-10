@@ -343,6 +343,19 @@ def test_blank_or_non_numeric_count_gives_error(clean, bad):
     assert "checks" not in result
 
 
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf", "1e999"])
+def test_non_finite_units_in_the_log_give_error(clean, bad):
+    log = (clean / "cleaning_log.csv").read_text().splitlines()
+    header = log[0].split(",")
+    row = log[1].split(",")
+    row[header.index("units_changed")] = bad
+    log[1] = ",".join(row)
+    (clean / "cleaning_log.csv").write_text("\n".join(log) + "\n")
+    result = validate_clean(str(clean))
+    assert "units_changed" in result["error"]
+    assert "checks" not in result
+
+
 def test_unreadable_log_gives_error(clean):
     (clean / "cleaning_log.csv").write_bytes(b"\xff\xfe\x00bad")
     assert "error" in validate_clean(str(clean))

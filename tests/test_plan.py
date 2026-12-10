@@ -1,5 +1,6 @@
 import copy
 import hashlib
+import os
 
 import duckdb
 import pytest
@@ -267,6 +268,25 @@ def test_failed_rerun_keeps_the_old_output(setup):
     ]  # fmt: skip
     path.write_text(yaml.safe_dump(plan))
     assert "error" in apply_plan_in(str(path), str(out), runs)
+    assert digest(out) == before
+    assert [p.name for p in (runs / "toy").iterdir()] == ["r1"]
+
+
+def test_failed_promotion_restores_the_old_output(setup, monkeypatch):
+    raw, path, runs, _ = setup
+    out = runs / "toy" / "r1"
+    assert "error" not in apply_plan_in(str(path), str(out), runs)
+    before = digest(out)
+    real = os.replace
+
+    def fail_on_store(src, dst):
+        # Fail when the new store.parquet is moved in, after earlier files moved.
+        if str(dst).endswith("store.parquet") and "-old-" not in str(src):
+            raise PermissionError("disk trouble")
+        real(src, dst)
+
+    monkeypatch.setattr("server.tools.actions.os.replace", fail_on_store)
+    assert "disk trouble" in apply_plan_in(str(path), str(out), runs)["error"]
     assert digest(out) == before
     assert [p.name for p in (runs / "toy").iterdir()] == ["r1"]
 

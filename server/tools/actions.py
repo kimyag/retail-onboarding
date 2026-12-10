@@ -168,19 +168,41 @@ def _apply(plan: dict, plan_path: Path, raw_dir: Path, out: Path) -> dict:
     extras_dir = _destination(out, "extras")
     out.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{out.name}-", dir=out.parent))
+    backup = Path(tempfile.mkdtemp(prefix=f".{out.name}-old-", dir=out.parent))
     try:
         result = _build(plan, plan_path, raw_dir, staging)
         out.mkdir(exist_ok=True)
-        for name, destination in final.items():
-            os.replace(staging / name, destination)
-        shutil.rmtree(extras_dir, ignore_errors=True)
-        if (staging / "extras").is_dir():
-            os.replace(staging / "extras", extras_dir)
+        _promote(staging, backup, {**final, "extras": extras_dir})
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(backup, ignore_errors=True)
     result["output_dir"] = str(out)
     result["cleaning_log"] = str(final["cleaning_log.csv"])
     return result
+
+
+def _promote(staging: Path, backup: Path, moves: dict[str, Path]) -> None:
+    """Move each staged item to its destination. The old item goes to backup
+    first; when any step fails, every change is undone and the error is raised."""
+    saved: list[tuple[Path, Path]] = []
+    placed: list[Path] = []
+    try:
+        for name, destination in moves.items():
+            if os.path.lexists(destination):
+                os.replace(destination, backup / name)
+                saved.append((backup / name, destination))
+            if (staging / name).exists():
+                os.replace(staging / name, destination)
+                placed.append(destination)
+    except BaseException:
+        for destination in reversed(placed):
+            if destination.is_dir() and not destination.is_symlink():
+                shutil.rmtree(destination, ignore_errors=True)
+            else:
+                destination.unlink(missing_ok=True)
+        for old, destination in reversed(saved):
+            os.replace(old, destination)
+        raise
 
 
 def _build(plan: dict, plan_path: Path, raw_dir: Path, out: Path) -> dict:

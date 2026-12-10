@@ -210,7 +210,7 @@ def apply_fixes(
             affected = _APPLY[fix["type"]](connection, fix, condition)
         except duckdb.Error as error:
             raise PlanError(f"fixes {fix['id']}: {error}") from error
-        change = round(_units(connection) - before, 6)
+        change = _units(connection) - before
         removing = fix["type"] in REMOVING
         log.append(
             {

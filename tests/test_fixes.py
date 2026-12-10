@@ -114,6 +114,16 @@ def test_log_records_the_units_removed_or_changed(tmp_path):
     assert all(e["units_removed"] == e["units_changed"] == "0.0" for e in log[4:])
 
 
+def test_small_unit_changes_add_up_in_the_log(tmp_path):
+    fixes = [
+        fix("scale_value", column="units_sold", factor=0.9999996) | {"id": f"s{i}"}
+        for i in range(3)
+    ]
+    _, _, log = run(tmp_path, "2024-01-01,1,a,1,false\n", fixes)
+    total = sum(float(e["units_changed"]) for e in log[:3])
+    assert total == pytest.approx(0.9999988 - 1, abs=1e-9)
+
+
 def test_set_flag_cannot_set_is_filled_zero(tmp_path):
     raw = tmp_path / "raw"
     raw.mkdir()
