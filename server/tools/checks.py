@@ -209,3 +209,115 @@ def check_units(
             {"item": _json(key), "fractional_rows": n} for key, n in rows[:GROUP_LIMIT]
         ]
     return result
+
+
+@_tool
+def find_stockout_candidates(
+    connection,
+    table: str,
+    store_column: str,
+    item_column: str,
+    date_column: str,
+    quantity_column: str,
+    min_zero_days: int = 7,
+    min_daily_sales: float = 1.0,
+) -> dict:
+    """Store and item pairs with a long zero-sale run where the item usually sells.
+
+    A day with no row, or no positive quantity, is a zero-sale day. Only days
+    between the pair's first and last sale count, so items not yet launched or
+    already dropped are not flagged. The normal rate is the pair's units per day
+    over its whole span from first to last sale.
+    """
+    try:
+        min_zero_days = _whole_days(min_zero_days, "min_zero_days")
+    except ValueError as error:
+        return {"error": str(error)}
+    if (
+        isinstance(min_daily_sales, bool)
+        or not isinstance(min_daily_sales, int | float)
+        or min_daily_sales < 0
+    ):
+        return {"error": "min_daily_sales must be a number, 0 or more"}
+    _check_columns(
+        connection, table, store_column, item_column, date_column, quantity_column
+    )
+    store, item = _quote(store_column), _quote(item_column)
+    date, quantity = _quote(date_column), _quote(quantity_column)
+    sql = (
+        f"WITH daily AS (SELECT {store} AS store, {item} AS item, "
+        f"CAST({date} AS DATE) AS day, sum({quantity}) AS units "
+        f"FROM {_quote(table)} WHERE {store} IS NOT NULL AND {item} IS NOT NULL "
+        f"AND {date} IS NOT NULL GROUP BY ALL), "
+        "sold AS (SELECT store, item, day, units FROM daily WHERE units > 0), "
+        "span AS (SELECT store, item, min(day) AS first_sale, max(day) AS last_sale, "
+        "sum(units) AS total_units FROM sold GROUP BY store, item), "
+        "calendar AS (SELECT store, item, total_units, first_sale, last_sale, "
+        "CAST(unnest(generate_series(first_sale, last_sale, INTERVAL 1 DAY)) "
+        "AS DATE) AS day FROM span), "
+        "zero_days AS (SELECT c.store, c.item, c.total_units, c.first_sale, "
+        "c.last_sale, c.day, "
+        "c.day - CAST(row_number() OVER "
+        "(PARTITION BY c.store, c.item ORDER BY c.day) AS INTEGER) AS run_id "
+        "FROM calendar c LEFT JOIN sold s ON s.store = c.store AND s.item = c.item "
+        "AND s.day = c.day WHERE s.day IS NULL), "
+        "runs AS (SELECT store, item, min(day) AS run_start, max(day) AS run_end, "
+        "count(*) AS zero_days, any_value(total_units) AS total_units, "
+        "any_value(first_sale) AS first_sale, any_value(last_sale) AS last_sale "
+        "FROM zero_days GROUP BY store, item, run_id) "
+        "SELECT store, item, run_start, run_end, zero_days, "
+        "total_units / (last_sale - first_sale + 1) AS normal_daily_sales "
+        f"FROM runs WHERE zero_days >= {max(min_zero_days, 1)} "
+        f"AND total_units / (last_sale - first_sale + 1) "
+        f">= {float(min_daily_sales)!r} "
+        "ORDER BY zero_days DESC, store, item, run_start"
+    )
+    pairs = connection.execute(
+        f"SELECT count(DISTINCT (store, item)) FROM ({sql})"
+    ).fetchone()[0]
+    return _result(
+        connection,
+        sql,
+        table=table,
+        min_zero_days=min_zero_days,
+        min_daily_sales=min_daily_sales,
+        pairs_with_runs=pairs,
+    )
+
+
+@_tool
+def find_spikes(
+    connection,
+    table: str,
+    group_columns: list[str],
+    quantity_column: str,
+    factor: float = 10,
+) -> dict:
+    """Rows whose quantity is above factor times their group's median positive value."""
+    if not group_columns:
+        return {"error": "group_columns must name at least one column"}
+    if isinstance(factor, bool) or not isinstance(factor, int | float) or factor <= 0:
+        return {"error": "factor must be a number above 0"}
+    _check_columns(connection, table, quantity_column, *group_columns)
+    source, quantity = _quote(table), _quote(quantity_column)
+    groups = ", ".join(_quote(c) for c in group_columns)
+    match = " AND ".join(
+        f"t.{_quote(c)} IS NOT DISTINCT FROM m.{_quote(c)}" for c in group_columns
+    )
+    sql = (
+        f"WITH medians AS (SELECT {groups}, median({quantity}) AS group_median "
+        f"FROM {source} WHERE {quantity} > 0 GROUP BY {groups}) "
+        "SELECT t.*, m.group_median, "
+        f"t.{quantity} / m.group_median AS times_median "
+        f"FROM {source} t JOIN medians m ON {match} "
+        f"WHERE t.{quantity} > {float(factor)!r} * m.group_median "
+        "ORDER BY times_median DESC"
+    )
+    return _result(
+        connection,
+        sql,
+        table=table,
+        group_columns=group_columns,
+        quantity_column=quantity_column,
+        factor=factor,
+    )
