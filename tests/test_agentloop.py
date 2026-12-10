@@ -992,18 +992,168 @@ def test_queue_comments_on_the_issue_when_no_pull_request_closed_it(fakes):
     assert PHASE_TEXT in body
 
 
-def test_queue_does_not_say_it_paused_when_the_variable_cannot_be_set(fakes):
-    code, _, calls, text = queue(
+def pause_failed_marker(milestone):
+    return agentloop.PAUSE_FAILED_MARKER.format(milestone)
+
+
+def marked(calls):
+    """(issue path, token) of each manual label the queue added."""
+    return [
+        (c["path"], c["token"])
+        for c in writes(calls)
+        if c["path"].endswith("/labels") and c["args"][-1] == "labels[]=manual"
+    ]
+
+
+def manual_on(number):
+    return (f"repos/{REPO}/issues/{number}/labels", BOT_TOKEN)
+
+
+# Phase 2 is done. Phase 3 has no open issue, so the next phase is 4.
+AFTER_PHASE_2 = [
+    issue(16, milestone=4),
+    issue(17, "#16", milestone=4),
+    issue(30, milestone=6),
+    issue(40),
+]
+
+
+def test_queue_fails_closed_when_the_variable_cannot_be_set(fakes):
+    code, outputs, calls, text = queue(
         fakes,
-        [issue(16, milestone=3)],
+        AFTER_PHASE_2,
         comments={37: []},
         fail=f"PATCH {VARIABLE}",
         **PHASE_2_DONE,
     )
 
     assert code != 0
-    assert posted(calls) == []
-    assert labeled(calls) == []
+    assert "paused" not in outputs
+    # Nothing starts, and every open issue of the next phase gets manual, from the bot.
+    assert labeled(calls) == [
+        (f"repos/{REPO}/issues/16/labels", "labels[]=manual"),
+        (f"repos/{REPO}/issues/17/labels", "labels[]=manual"),
+    ]
+    assert marked(calls) == [manual_on(16), manual_on(17)]
+    # One comment from the bot on the phase's last pull request, saying why and
+    # listing exactly the issues it marked.
+    [(path, body, token)] = posted(calls)
+    assert path == f"repos/{REPO}/issues/37/comments"
+    assert token == BOT_TOKEN
+    assert body.startswith(f"body={pause_failed_marker(2)}\n")
+    assert "could not pause after Phase 2" in body
+    assert "gh: Server Error (HTTP 500)" in body
+    assert "it added `manual` to #16, #17." in body
+    assert "remove `manual` from exactly #16, #17," in body
+    assert "hold" not in body
+    assert phase_marker(2) not in body
+    assert PHASE_TEXT not in body
+    assert "::error::Could not set AUTO_QUEUE to false: gh: Server Error" in text
+
+
+def test_a_failed_pause_leaves_an_issue_that_was_already_manual_alone(fakes):
+    issues = [issue(16, milestone=4, labels=["manual"]), issue(17, milestone=4)]
+
+    code, _, calls, text = queue(
+        fakes,
+        issues,
+        comments={37: []},
+        fail=f"PATCH {VARIABLE}",
+        **PHASE_2_DONE,
+    )
+
+    assert code != 0
+    assert marked(calls) == [manual_on(17)]
+    [(_, body, _)] = posted(calls)
+    assert "it added `manual` to #17." in body
+    assert "#16 already had `manual` and keep it." in body
+    assert "remove `manual` from exactly #17," in body
+
+
+@pytest.mark.parametrize(
+    "existing, posts",
+    [
+        ([queue_comment(pause_failed_marker(2))], 0),
+        ([queue_comment(pause_failed_marker(2), user="someone")], 1),
+    ],
+    ids=["already-reported", "marker-from-a-person"],
+)
+def test_queue_reports_a_failed_pause_once_and_keeps_failing(fakes, existing, posts):
+    code, _, calls, text = queue(
+        fakes,
+        AFTER_PHASE_2,
+        comments={37: existing},
+        fail=f"PATCH {VARIABLE}",
+        **PHASE_2_DONE,
+    )
+
+    assert code != 0
+    assert marked(calls) == [manual_on(16), manual_on(17)]
+    assert len(posted(calls)) == posts
+
+
+def test_a_failed_label_still_comments_and_fails(fakes):
+    code, _, calls, text = queue(
+        fakes,
+        AFTER_PHASE_2,
+        comments={37: []},
+        fail=f"PATCH {VARIABLE}|POST repos/{REPO}/issues/16/labels",
+        **PHASE_2_DONE,
+    )
+
+    assert code != 0
+    # Both are tried (the fake logs the failed call too); only #17 got it.
+    assert marked(calls) == [manual_on(16), manual_on(17)]
+    [(_, body, _)] = posted(calls)
+    assert "it added `manual` to #17." in body
+    assert "It could not add `manual` to #16: add it by hand." in body
+    assert "Could not add manual to #16." in text
+
+
+def test_a_failed_pause_with_no_later_phase_marks_nothing_and_fails(fakes):
+    code, _, calls, text = queue(
+        fakes,
+        [issue(40)],
+        comments={37: []},
+        fail=f"PATCH {VARIABLE}",
+        **PHASE_2_DONE,
+    )
+
+    assert code != 0
+    assert marked(calls) == []
+    [(_, body, _)] = posted(calls)
+    assert "No later phase has open issues, so no issue was marked." in body
+
+
+def test_marked_issues_stay_stopped_when_another_phase_issue_closes(fakes):
+    # The case the labels are for: the pause failed after phase 2, then an issue of
+    # phase 6 closed. The issue closed last now has open siblings, so the queue does
+    # not try the pause again, and without the labels it would start #16.
+    closed = PHASE_2_DONE["closed_issues"] + [
+        closed_issue(29, 6, "2026-12-10T03:00:00Z")
+    ]
+    issues = [
+        issue(16, milestone=4, labels=["manual"]),
+        issue(17, "#16", milestone=4, labels=["manual"]),
+        issue(30, "#17", milestone=6),
+    ]
+
+    code, _, calls, text = queue(
+        fakes, issues, closed_issues=closed, closed_pulls=PHASE_2_DONE["closed_pulls"]
+    )
+
+    assert code == 0, text
+    assert writes(calls) == []
+    assert "#16: skipped, labeled manual." in text
+    assert "::notice::No issue is ready. Nothing new starts." in text
+
+
+def test_hold_on_an_issue_does_not_stop_the_queue(fakes):
+    # hold only keeps merge.yml from merging; the queue still starts the issue.
+    code, _, calls, text = queue(fakes, [issue(16, milestone=4, labels=["hold"])])
+
+    assert code == 0, text
+    assert labeled(calls) == started(16)
 
 
 def test_queue_reports_a_red_main_before_a_finished_phase(fakes):

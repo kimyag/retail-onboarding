@@ -186,12 +186,14 @@ def test_every_removal_is_logged(tmp_path):
     result, sales, log = run(tmp_path, body, fixes)
     removed = sum(int(e["rows_affected"]) for e in log if e["type"].startswith("drop_"))
     assert removed == 4 - len(sales) == result["rows_removed"] == 2
-    assert [e["fix_id"] for e in log] == [f["id"] for f in fixes]
+    assert [e["fix_id"] for e in log[: len(fixes)]] == [f["id"] for f in fixes]
+    assert all(e["fix_id"].startswith("derive-") for e in log[len(fixes) :])
 
 
-def test_no_fixes_writes_header_only_log(tmp_path):
+def test_no_fixes_logs_only_the_derived_steps(tmp_path):
     _, _, log = run(tmp_path, "2024-01-01,1,a,5,false\n", [])
-    assert log == []
+    assert log
+    assert all(e["fix_id"].startswith("derive-") for e in log)
     assert (tmp_path / "runs/o/cleaning_log.csv").read_text().startswith("fix_id,type")
 
 
