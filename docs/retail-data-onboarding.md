@@ -70,7 +70,7 @@ Every client's data is converted into four tables. The model stays small on purp
 | store | store_id | city, region, store_type, cluster, first_sale_date, last_sale_date | The sale dates show when a store opened or closed. |
 | calendar | date | day_of_week, is_holiday, holiday_name, event_name, all_stores_closed | One row per date in the data range. |
 
-Two rules apply to every table. First, flag, don't erase: a suspect value gets a flag, and only clear errors are removed. Second, every removed or changed row appears in the cleaning log with its reason.
+Two rules apply to every table. First, flag, don't erase: a suspect value gets a flag, and only clear errors are removed. Second, every fix appears in the cleaning log with its reason, the number of rows it affected and the units it removed or changed.
 
 ## Outputs
 

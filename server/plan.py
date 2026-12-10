@@ -67,7 +67,8 @@ FIX_TYPES: dict[str, set[str]] = {
     "drop_rows": set(),
 }
 _FIX_COMMON = {"id", "type", "where", "reason", "check"}
-_FLAGS = ("on_promo", "is_filled_zero", "stockout_suspect")
+# is_filled_zero is set only by fill_missing_days.
+_FLAGS = ("on_promo", "stockout_suspect")
 
 
 class PlanError(Exception):

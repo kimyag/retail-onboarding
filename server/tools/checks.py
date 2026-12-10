@@ -7,12 +7,12 @@ nothing: they only report what the rule found. Errors come back as
 {"error": message}, like the fact tools.
 """
 
+from server.db import quote
 from server.tools.facts import (
-    _columns,
-    _json,
-    _quote,
-    _require_column,
-    _tool,
+    require_column,
+    table_columns,
+    to_json,
+    tool,
 )
 
 SAMPLE_LIMIT = 20
@@ -28,7 +28,7 @@ def _result(connection, sql: str, **summary) -> dict:
     cursor = connection.execute(sql)
     names = [column[0] for column in cursor.description]
     sample = [
-        dict(zip(names, _json(list(row)))) for row in cursor.fetchmany(SAMPLE_LIMIT)
+        dict(zip(names, to_json(list(row)))) for row in cursor.fetchmany(SAMPLE_LIMIT)
     ]
     return {
         "finding_count": _count(connection, sql),
@@ -39,14 +39,14 @@ def _result(connection, sql: str, **summary) -> dict:
 
 
 def _total(connection, table: str) -> int:
-    return connection.execute(f"SELECT count(*) FROM {_quote(table)}").fetchone()[0]
+    return connection.execute(f"SELECT count(*) FROM {quote(table)}").fetchone()[0]
 
 
 def _check_columns(connection, table: str, *names: str | None) -> dict[str, str]:
-    columns = _columns(connection, table)
+    columns = table_columns(connection, table)
     for name in names:
         if name is not None:
-            _require_column(columns, table, name)
+            require_column(columns, table, name)
     return columns
 
 
@@ -56,15 +56,15 @@ def _whole_days(value, name: str) -> int:
     return value
 
 
-@_tool
+@tool
 def check_duplicates(connection, table: str, key_columns: list[str]) -> dict:
     """Repeated keys and how often each repeats."""
     if not key_columns:
         return {"error": "key_columns must name at least one column"}
     _check_columns(connection, table, *key_columns)
-    keys = ", ".join(_quote(c) for c in key_columns)
+    keys = ", ".join(quote(c) for c in key_columns)
     sql = (
-        f"SELECT {keys}, count(*) AS repeat_count FROM {_quote(table)} "
+        f"SELECT {keys}, count(*) AS repeat_count FROM {quote(table)} "
         f"GROUP BY {keys} HAVING count(*) > 1 ORDER BY repeat_count DESC, {keys}"
     )
     extra = connection.execute(
@@ -80,20 +80,20 @@ def check_duplicates(connection, table: str, key_columns: list[str]) -> dict:
     )
 
 
-@_tool
+@tool
 def find_negative_sales(
     connection, table: str, quantity_column: str, group_column: str | None = None
 ) -> dict:
     """Rows with a negative quantity, their share, and a count per group if given."""
     _check_columns(connection, table, quantity_column, group_column)
-    source, quantity = _quote(table), _quote(quantity_column)
+    source, quantity = quote(table), quote(quantity_column)
     sql = f"SELECT * FROM {source} WHERE {quantity} < 0 ORDER BY {quantity}"
     total = _total(connection, table)
     result = _result(connection, sql, table=table, quantity_column=quantity_column)
     result["total_rows"] = total
     result["share"] = result["finding_count"] / total if total else 0.0
     if group_column is not None:
-        group = _quote(group_column)
+        group = quote(group_column)
         group_sql = (
             f"SELECT {group}, count(*) AS negative_rows FROM {source} "
             f"WHERE {quantity} < 0 GROUP BY {group} "
@@ -104,12 +104,12 @@ def find_negative_sales(
         result["group_sql"] = group_sql
         result["group_count"] = len(rows)
         result["group_counts"] = [
-            {"group": _json(key), "negative_rows": n} for key, n in rows[:GROUP_LIMIT]
+            {"group": to_json(key), "negative_rows": n} for key, n in rows[:GROUP_LIMIT]
         ]
     return result
 
 
-@_tool
+@tool
 def find_store_gaps(
     connection,
     table: str,
@@ -123,10 +123,10 @@ def find_store_gaps(
     except ValueError as error:
         return {"error": str(error)}
     _check_columns(connection, table, date_column, store_column)
-    date, store = _quote(date_column), _quote(store_column)
+    date, store = quote(date_column), quote(store_column)
     sql = (
         f"WITH days AS (SELECT DISTINCT {store} AS store, CAST({date} AS DATE) AS day "
-        f"FROM {_quote(table)} WHERE {store} IS NOT NULL AND {date} IS NOT NULL), "
+        f"FROM {quote(table)} WHERE {store} IS NOT NULL AND {date} IS NOT NULL), "
         "steps AS (SELECT store, day, "
         "lag(day) OVER (PARTITION BY store ORDER BY day) AS previous_day FROM days) "
         "SELECT store, previous_day + 1 AS gap_start, day - 1 AS gap_end, "
@@ -147,7 +147,7 @@ def find_store_gaps(
     )
 
 
-@_tool
+@tool
 def check_join_coverage(
     connection,
     child_table: str,
@@ -159,8 +159,8 @@ def check_join_coverage(
     parent_key = parent_key or key
     _check_columns(connection, child_table, key)
     _check_columns(connection, parent_table, parent_key)
-    child_key, parent_col = _quote(key), _quote(parent_key)
-    child, parent = _quote(child_table), _quote(parent_table)
+    child_key, parent_col = quote(key), quote(parent_key)
+    child, parent = quote(child_table), quote(parent_table)
     sql = (
         f"SELECT {child_key} AS missing_key, count(*) AS child_rows FROM {child} "
         f"WHERE {child_key} IS NOT NULL AND {child_key} NOT IN "
@@ -182,13 +182,13 @@ def check_join_coverage(
     )
 
 
-@_tool
+@tool
 def check_units(
     connection, table: str, quantity_column: str, item_column: str | None = None
 ) -> dict:
     """Rows with a fractional quantity, which suggests sale by weight."""
     _check_columns(connection, table, quantity_column, item_column)
-    source, quantity = _quote(table), _quote(quantity_column)
+    source, quantity = quote(table), quote(quantity_column)
     fraction = f"{quantity} <> round({quantity})"
     sql = f"SELECT * FROM {source} WHERE {fraction} ORDER BY {quantity}"
     total = _total(connection, table)
@@ -196,7 +196,7 @@ def check_units(
     result["total_rows"] = total
     result["share"] = result["finding_count"] / total if total else 0.0
     if item_column is not None:
-        item = _quote(item_column)
+        item = quote(item_column)
         item_sql = (
             f"SELECT {item}, count(*) AS fractional_rows FROM {source} "
             f"WHERE {fraction} GROUP BY {item} ORDER BY fractional_rows DESC, {item}"
@@ -206,12 +206,13 @@ def check_units(
         result["item_sql"] = item_sql
         result["item_count"] = len(rows)
         result["item_counts"] = [
-            {"item": _json(key), "fractional_rows": n} for key, n in rows[:GROUP_LIMIT]
+            {"item": to_json(key), "fractional_rows": n}
+            for key, n in rows[:GROUP_LIMIT]
         ]
     return result
 
 
-@_tool
+@tool
 def find_stockout_candidates(
     connection,
     table: str,
@@ -242,12 +243,12 @@ def find_stockout_candidates(
     _check_columns(
         connection, table, store_column, item_column, date_column, quantity_column
     )
-    store, item = _quote(store_column), _quote(item_column)
-    date, quantity = _quote(date_column), _quote(quantity_column)
+    store, item = quote(store_column), quote(item_column)
+    date, quantity = quote(date_column), quote(quantity_column)
     sql = (
         f"WITH daily AS (SELECT {store} AS store, {item} AS item, "
         f"CAST({date} AS DATE) AS day, sum({quantity}) AS units "
-        f"FROM {_quote(table)} WHERE {store} IS NOT NULL AND {item} IS NOT NULL "
+        f"FROM {quote(table)} WHERE {store} IS NOT NULL AND {item} IS NOT NULL "
         f"AND {date} IS NOT NULL GROUP BY ALL), "
         "sold AS (SELECT store, item, day, units FROM daily WHERE units > 0), "
         "span AS (SELECT store, item, min(day) AS first_sale, max(day) AS last_sale, "
@@ -285,7 +286,7 @@ def find_stockout_candidates(
     )
 
 
-@_tool
+@tool
 def find_spikes(
     connection,
     table: str,
@@ -299,10 +300,10 @@ def find_spikes(
     if isinstance(factor, bool) or not isinstance(factor, int | float) or factor <= 0:
         return {"error": "factor must be a number above 0"}
     _check_columns(connection, table, quantity_column, *group_columns)
-    source, quantity = _quote(table), _quote(quantity_column)
-    groups = ", ".join(_quote(c) for c in group_columns)
+    source, quantity = quote(table), quote(quantity_column)
+    groups = ", ".join(quote(c) for c in group_columns)
     match = " AND ".join(
-        f"t.{_quote(c)} IS NOT DISTINCT FROM m.{_quote(c)}" for c in group_columns
+        f"t.{quote(c)} IS NOT DISTINCT FROM m.{quote(c)}" for c in group_columns
     )
     sql = (
         f"WITH medians AS (SELECT {groups}, median({quantity}) AS group_median "

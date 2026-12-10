@@ -12,20 +12,20 @@ from pathlib import Path
 
 import duckdb
 
-from server.db import _GLOB_ESCAPES
-from server.plan import FIX_TYPES, KEYS, PlanError
+from server.db import literal, quote, read_call
+from server.plan import FIX_TYPES, KEYS, STANDARD_TABLES, PlanError
 
-LOG_COLUMNS = ["fix_id", "type", "rows_affected", "reason", "source_check"]
+LOG_COLUMNS = [
+    "fix_id", "type", "rows_affected", "units_removed", "units_changed",
+    "reason", "source_check",
+]  # fmt: skip
+# Units are units_sold minus units_returned. split_returns moves units from one to
+# the other, so it leaves the total as it was.
+UNITS = "coalesce(units_sold, 0) - coalesce(units_returned, 0)"
 REMOVING = {"drop_duplicates", "drop_rows"}
 _TABLE = "sales"
-_COLUMNS = [
-    "date", "store_id", "sku_id", "units_sold", "units_returned",
-    "on_promo", "is_filled_zero", "stockout_suspect",
-]  # fmt: skip
-
-
-def _quote(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
+_COLUMNS = list(STANDARD_TABLES["sales_daily"])
+_ROW = "_rn"  # the position of the row in the file, kept through the fixes
 
 
 def _walk(node):
@@ -58,6 +58,12 @@ def check_filter(connection, where: str, fix_id: str) -> str:
     return condition
 
 
+def _units(connection) -> float:
+    return connection.execute(
+        f"SELECT coalesce(sum({UNITS}), 0) FROM {_TABLE}"
+    ).fetchone()[0]
+
+
 def _count(connection, condition: str) -> int:
     sql = f"SELECT count(*) FROM {_TABLE} WHERE {condition}"
     return connection.execute(sql).fetchone()[0]
@@ -65,16 +71,17 @@ def _count(connection, condition: str) -> int:
 
 def _drop_duplicates(connection, fix: dict, condition: str) -> int:
     keys = fix.get("keys") or KEYS["sales_daily"]
-    group = ", ".join(_quote(k) for k in keys)
+    group = ", ".join(quote(k) for k in keys)
     return connection.execute(
-        f"DELETE FROM {_TABLE} WHERE _rn IN (SELECT _rn FROM ("
-        f"SELECT _rn, row_number() OVER (PARTITION BY {group} ORDER BY _rn) AS n "
+        f"DELETE FROM {_TABLE} WHERE {_ROW} IN (SELECT {_ROW} FROM ("
+        f"SELECT {_ROW}, row_number() OVER (PARTITION BY {group} ORDER BY {_ROW}) "
+        f"AS n "
         f"FROM {_TABLE} WHERE {condition}) WHERE n > 1)"
     ).fetchone()[0]
 
 
 def _recode_key(connection, fix: dict, condition: str) -> int:
-    column = _quote(fix["column"])
+    column = quote(fix["column"])
     cases = " ".join(
         "WHEN CAST({c} AS VARCHAR) = ? THEN ?".format(c=column) for _ in fix["mapping"]
     )
@@ -90,13 +97,14 @@ def _recode_key(connection, fix: dict, condition: str) -> int:
 
 def _split_returns(connection, fix: dict, condition: str) -> int:
     return connection.execute(
-        "UPDATE sales SET units_returned = coalesce(units_returned, 0) - units_sold, "
+        f"UPDATE {_TABLE} SET "
+        "units_returned = coalesce(units_returned, 0) - units_sold, "
         f"units_sold = 0 WHERE {condition} AND units_sold < 0"
     ).fetchone()[0]
 
 
 def _set_flag(connection, fix: dict, condition: str) -> int:
-    flag = _quote(fix["flag"])
+    flag = quote(fix["flag"])
     return connection.execute(
         f"UPDATE {_TABLE} SET {flag} = ? WHERE {condition} "
         f"AND {flag} IS DISTINCT FROM ?",
@@ -116,7 +124,8 @@ def _fill_missing_days(connection, fix: dict, condition: str) -> int:
             FROM pairs, generate_series(first_day, last_day, INTERVAL 1 DAY) AS t(day)
         )
         SELECT g.date, g.store_id, g.sku_id, 0.0, 0.0, false, true, false,
-               (SELECT coalesce(max(_rn), 0) FROM {_TABLE}) + row_number() OVER ()
+               (SELECT coalesce(max({_ROW}), 0) FROM {_TABLE})
+               + row_number() OVER (ORDER BY g.store_id, g.sku_id, g.date)
         FROM grid g WHERE NOT EXISTS (
             SELECT 1 FROM {_TABLE} s
             WHERE s.store_id = g.store_id AND s.sku_id = g.sku_id AND s.date = g.date
@@ -139,7 +148,7 @@ def _fix_date_format(connection, fix: dict, condition: str) -> int:
 
 
 def _scale_value(connection, fix: dict, condition: str) -> int:
-    column = _quote(fix["column"])
+    column = quote(fix["column"])
     return connection.execute(
         f"UPDATE {_TABLE} SET {column} = {column} * ? "
         f"WHERE {condition} AND {column} IS NOT NULL",
@@ -169,7 +178,8 @@ def apply_fixes(
 ) -> list[dict]:
     """Apply the plan's fixes to the sales_daily Parquet file and rewrite it.
 
-    Returns one log entry for each fix, in order. The option
+    Returns one log entry for each fix, in order, with the units each one
+    removed (drop_duplicates, drop_rows) or changed (the others). The option
     fill_missing_days_with_zero adds a fix_missing_days entry at the end.
     """
     fixes = list(plan["fixes"])
@@ -186,31 +196,36 @@ def apply_fixes(
         )
     if not fixes:
         return []
-    path = str(parquet).replace("'", "''")
-    read_path = str(parquet).translate(_GLOB_ESCAPES).replace("'", "''")
     cols = ", ".join(_COLUMNS)
+    # file_row_number is the order of the rows in the file, the same on every run.
     connection.execute(
         f"CREATE OR REPLACE TABLE {_TABLE} AS SELECT {cols}, "
-        f"row_number() OVER () AS _rn FROM read_parquet('{read_path}')"
+        f"file_row_number AS {_ROW} FROM {read_call(parquet, file_row_number=True)}"
     )
     log = []
     for fix in fixes:
         condition = check_filter(connection, fix.get("where", "true"), fix["id"])
+        before = _units(connection)
         try:
             affected = _APPLY[fix["type"]](connection, fix, condition)
         except duckdb.Error as error:
             raise PlanError(f"fixes {fix['id']}: {error}") from error
+        change = round(_units(connection) - before, 6)
+        removing = fix["type"] in REMOVING
         log.append(
             {
                 "fix_id": fix["id"],
                 "type": fix["type"],
                 "rows_affected": affected,
+                "units_removed": 0.0 - change if removing else 0.0,
+                "units_changed": 0.0 if removing else change,
                 "reason": fix["reason"],
                 "source_check": fix["check"],
             }
         )
     connection.execute(
-        f"COPY (SELECT {cols} FROM {_TABLE} ORDER BY _rn) TO '{path}' (FORMAT parquet)"
+        f"COPY (SELECT {cols} FROM {_TABLE} ORDER BY {_ROW}) "
+        f"TO {literal(str(parquet))} (FORMAT parquet)"
     )
     return log
 

@@ -29,16 +29,16 @@ Every fix has these keys: `id` (unique), `type`, `where`, `reason` and `check` (
 
 | Type | Extra keys | Effect |
 | --- | --- | --- |
-| drop_duplicates | `keys` (default date, store_id, sku_id) | Keeps the first row of each key among the targeted rows and removes the others. |
+| drop_duplicates | `keys` (default date, store_id, sku_id) | Keeps the first row of each key among the targeted rows, in the order of the file, and removes the others. |
 | recode_key | `column` (store_id or sku_id), `mapping` (old: new) | Replaces keys. |
 | split_returns | none | Targeted rows with a negative `units_sold` get `units_returned` increased by the amount and `units_sold` set to 0. No row is removed. |
-| set_flag | `flag` (on_promo, is_filled_zero or stockout_suspect), `value` (default true) | Sets a flag. |
+| set_flag | `flag` (on_promo or stockout_suspect), `value` (default true) | Sets a flag. |
 | fill_missing_days | none | For each store and SKU with a targeted row, adds a row for each missing date between its first and last date, with zero sales and `is_filled_zero` true. |
 | fix_date_format | none | Swaps day and month of the targeted dates, for a d/m date read as m/d. Stops the run if a targeted day is above 12. |
 | scale_value | `column` (units_sold or units_returned), `factor` | Multiplies the value. |
 | drop_rows | `where` (required) | Removes the targeted rows. |
 
-Flag, don't erase: only `drop_duplicates` and `drop_rows` remove rows. Their removals are in the log with the count.
+Flag, don't erase: only `drop_duplicates` and `drop_rows` remove rows. Their removals are in the log with the count and the units removed.
 
 ## Derived columns
 
@@ -52,14 +52,14 @@ Stores and items in `sales_daily` that are missing from a mapped store or produc
 
 ## Output
 
-`apply_plan(plan_path, output_dir)` writes into `output_dir`, which must be under `runs/`, and never writes into the raw folder:
+`apply_plan(plan_path, output_dir)` writes into `output_dir`, which must be under `runs/` (a relative path starts at the repository root), and never writes into the raw folder. It builds the files in a temporary folder and moves them in when the run succeeds, so a failed run leaves no partial output, and a rerun replaces the old files and clears `extras/`:
 
 - `sales_daily.parquet`, `product.parquet`, `store.parquet`, `calendar.parquet`, with the columns of docs/data-model.md.
 - `cleaning_plan.yaml`, a copy of the plan.
-- `cleaning_log.csv`: one line for each fix, in order, then one for each derived step, with `fix_id`, `type`, `rows_affected`, `reason` and `source_check`. 
+- `cleaning_log.csv`: one line for each fix, in order, then one for each derived step, with `fix_id`, `type`, `rows_affected`, `units_removed`, `units_changed`, `reason` and `source_check`. Units are `units_sold` minus `units_returned`. `units_removed` is the units of the rows a removing fix (`drop_duplicates`, `drop_rows`) took out, and `units_changed` the change in units made by any other fix (`scale_value`); both are 0 for the derived steps.
 - `extras/`: every raw file that no table uses, such as an oil price file, copied unchanged.
 
-A bad plan gives `{"error": message}` that names the key to change.
+A bad plan, or a file that cannot be read or written, gives `{"error": message}` that names the key to change.
 
 ## Example
 

@@ -3,7 +3,7 @@ import pytest
 import yaml
 
 from server.tools.actions import apply_plan_in
-from server.tools.validate import _figures, validate_clean
+from server.tools.validate import _compare, validate_clean
 
 PLAN = {
     "version": 1,
@@ -161,7 +161,8 @@ def test_missing_log_entries_fail_log_check(clean):
     assert len(kept) == len(lines) - 2
     log.write_text("\n".join(kept) + "\n")
     result = validate_clean(str(clean))
-    assert failed(result) == {"log_matches_plan"}
+    # The grams line also holds the units the fix changed, so unit_totals fails too.
+    assert failed(result) == {"log_matches_plan", "unit_totals"}
     check = result["checks"][-1]
     assert check["count"] == 2
     assert {x["fix_id"] for x in check["samples"]} == {"grams", "returns"}
@@ -239,7 +240,7 @@ def test_changed_reason_or_source_check_fails_log_check(clean):
 
 def test_removed_log_columns_fail_log_check(clean):
     log = clean / "cleaning_log.csv"
-    rows = [line.split(",")[:3] for line in log.read_text().splitlines()]
+    rows = [line.split(",")[:5] for line in log.read_text().splitlines()]
     log.write_text("\n".join(",".join(r) for r in rows) + "\n")
     check = validate_clean(str(clean))["checks"][-1]
     assert not check["passed"]
@@ -254,8 +255,8 @@ def test_log_check_sql_is_executable(clean):
 
 def test_row_counts_are_compared_exactly():
     big = 1_000_000_000
-    assert not _figures("row_counts", big, big - 1, "", exact=True)["passed"]
-    assert _figures("row_counts", big, big, "", exact=True)["passed"]
+    assert not _compare("row_counts", big, big - 1, "", exact=True)["passed"]
+    assert _compare("row_counts", big, big, "", exact=True)["passed"]
 
 
 def test_samples_are_capped_at_20(clean):
@@ -271,3 +272,77 @@ def test_samples_are_capped_at_20(clean):
 
 def test_missing_files_give_error(tmp_path):
     assert "apply_plan" in validate_clean(str(tmp_path))["error"]
+
+
+def test_unit_totals_use_the_logged_units_not_the_replay(clean):
+    # The grams fix scaled 3000 to 3: the log holds the 2997 units it removed.
+    lines = (clean / "cleaning_log.csv").read_text().splitlines()
+    assert lines[0].split(",")[3:5] == ["units_removed", "units_changed"]
+    grams = next(x for x in lines if x.startswith("grams,"))
+    assert grams.split(",")[4] == "-2997.0"
+    check = validate_clean(str(clean))["checks"][5]
+    assert check["name"] == "unit_totals"
+    assert check["passed"]
+    # Untouched units in the log make the expected total differ from the output.
+    (clean / "cleaning_log.csv").write_text(
+        (clean / "cleaning_log.csv").read_text().replace("-2997.0", "0.0")
+    )
+    result = validate_clean(str(clean))
+    assert "unit_totals" in failed(result)
+    sample = result["checks"][5]["samples"][0]
+    assert sample["expected"] == sample["actual"] + 2997
+
+
+def test_row_counts_and_unit_totals_report_real_sql(clean):
+    checks = {c["name"]: c for c in validate_clean(str(clean))["checks"]}
+    for name in ("row_counts", "unit_totals"):
+        sql = checks[name]["sql"]
+        assert "expected" in sql and "actual" in sql
+        expected, actual = duckdb.sql(sql).fetchall()[0]
+        assert expected == pytest.approx(actual)
+
+
+def test_extra_copy_of_a_log_line_fails_log_check(clean):
+    log = clean / "cleaning_log.csv"
+    lines = log.read_text().splitlines()
+    dupes = next(x for x in lines if x.startswith("dupes,"))
+    log.write_text("\n".join([*lines, dupes]) + "\n")
+    result = validate_clean(str(clean))
+    assert "log_matches_plan" in failed(result)
+    check = result["checks"][-1]
+    assert check["count"] == 1
+    assert check["samples"][0]["problem"] == "not in plan"
+    assert check["samples"][0]["fix_id"] == "dupes"
+    assert check["samples"][0]["copies"] == 1
+
+
+def _rewrite_log(clean, change):
+    log = clean / "cleaning_log.csv"
+    log.write_text(change(log.read_text()))
+    return validate_clean(str(clean))
+
+
+@pytest.mark.parametrize(
+    "column", ["type", "rows_affected", "units_removed", "units_changed"]
+)
+def test_log_without_a_number_or_type_column_gives_error(clean, column):
+    def drop(text):
+        rows = [line.split(",") for line in text.splitlines()]
+        at = rows[0].index(column)
+        return "\n".join(",".join(r[:at] + r[at + 1 :]) for r in rows) + "\n"
+
+    result = _rewrite_log(clean, drop)
+    assert column in result["error"]
+    assert "checks" not in result
+
+
+@pytest.mark.parametrize("bad", ["", "many", "1.5"])
+def test_blank_or_non_numeric_count_gives_error(clean, bad):
+    result = _rewrite_log(clean, lambda t: t.replace(",1,", f",{bad},", 1))
+    assert "rows_affected" in result["error"]
+    assert "checks" not in result
+
+
+def test_unreadable_log_gives_error(clean):
+    (clean / "cleaning_log.csv").write_bytes(b"\xff\xfe\x00bad")
+    assert "error" in validate_clean(str(clean))

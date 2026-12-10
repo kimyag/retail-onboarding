@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -69,3 +70,20 @@ def test_names_differing_only_in_case_raise(tmp_path: Path):
         connect_raw(tmp_path)
 
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+def test_read_call_escapes_glob_characters_and_quotes(tmp_path):
+    from server.db import read_call
+
+    folder = tmp_path / "a[1]'s"
+    folder.mkdir()
+    (tmp_path / "a1s").mkdir()
+    (folder / "t.csv").write_text("x\n1\n")
+    (tmp_path / "a1s" / "t.csv").write_text("x\n1\n2\n")
+    connection = duckdb.connect()
+    assert connection.execute(
+        f"SELECT * FROM {read_call(folder / 't.csv')}"
+    ).fetchall() == [(1,)]
+    sql = read_call(folder / "t.csv", all_varchar=True)
+    assert "all_varchar = true" in sql
+    assert connection.execute(f"SELECT * FROM {sql}").fetchall() == [("1",)]

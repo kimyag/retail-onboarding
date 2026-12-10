@@ -1,5 +1,6 @@
 import csv
 import datetime
+import random
 import re
 
 import duckdb
@@ -62,6 +63,69 @@ def test_drop_duplicates(tmp_path):
     assert len(sales) == 2
     assert log[0]["rows_affected"] == "1"
     assert result["rows_removed"] == 1
+
+
+def test_drop_duplicates_keeps_the_first_row_in_file_order(tmp_path):
+    # A large shuffled file: many rows share a key, and the units say which one
+    # came first. The kept row is the first in the file, on every run.
+    rng = random.Random(7)
+    body_rows = [
+        f"2024-01-{1 + k % 28:02d},{k % 9},a{k % 40},{n},false"
+        for n, k in enumerate(rng.randrange(2000) for _ in range(60000))
+    ]
+    first = {}
+    for row in body_rows:
+        date, store, sku, units, _ = row.split(",")
+        first.setdefault((date, store, sku), float(units))
+    for attempt in range(3):
+        folder = tmp_path / str(attempt)
+        folder.mkdir()
+        _, sales, log = run(
+            folder, "\n".join(body_rows) + "\n",
+            [fix("drop_duplicates")],
+        )  # fmt: skip
+        kept = {(str(r[0]), r[1], r[2]): r[3] for r in sales}
+        assert kept == {(d, s, k): u for (d, s, k), u in first.items()}
+        assert int(log[0]["rows_affected"]) == len(body_rows) - len(first)
+
+
+def test_log_records_the_units_removed_or_changed(tmp_path):
+    body = (
+        "2024-01-01,1,a,5,false\n2024-01-01,1,a,5,false\n"
+        "2024-01-02,2,b,-3,false\n2024-01-03,2,b,4,false\n"
+    )
+    _, _, log = run(
+        tmp_path, body,
+        [
+            fix("drop_duplicates"),
+            fix("split_returns"),
+            fix("scale_value", column="units_sold", factor=10,
+                where="store_id = '2'"),
+            fix("drop_rows", where="store_id = '2' AND units_sold = 0"),
+        ],
+    )  # fmt: skip
+    kept = {e["fix_id"]: (e["units_removed"], e["units_changed"]) for e in log[:4]}
+    assert kept == {
+        "f-drop_duplicates": ("5.0", "0.0"),
+        "f-split_returns": ("0.0", "0.0"),
+        "f-scale_value": ("0.0", "36.0"),
+        "f-drop_rows": ("-3.0", "0.0"),  # the row held 3 returned units,
+    }
+    assert all(e["units_removed"] == e["units_changed"] == "0.0" for e in log[4:])
+
+
+def test_set_flag_cannot_set_is_filled_zero(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "s.csv").write_text(HEADER + "2024-01-01,1,a,5,false\n")
+    plan = {**SALES, "raw_dir": str(raw),
+            "fixes": [fix("set_flag", flag="is_filled_zero")]}  # fmt: skip
+    path = tmp_path / "plan.yaml"
+    path.write_text(yaml.safe_dump(plan))
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    result = apply_plan_in(str(path), str(runs / "o"), runs)
+    assert "is_filled_zero" in result["error"] or "flag" in result["error"]
 
 
 def test_recode_key(tmp_path):
@@ -164,9 +228,9 @@ def test_drop_rows_and_log_columns(tmp_path):
         [fix("drop_rows", where="sku_id = 'test'")],
     )  # fmt: skip
     assert len(sales) == 1
-    assert list(log[0]) == ["fix_id", "type", "rows_affected", "reason", "source_check"]
     assert log[0] == {
         "fix_id": "f-drop_rows", "type": "drop_rows", "rows_affected": "2",
+        "units_removed": "18.0", "units_changed": "0.0",
         "reason": "because", "source_check": "chk",
     }  # fmt: skip
     assert result["rows"]["sales_daily"] == 1
