@@ -45,14 +45,15 @@ def _load(connection, table: str, path: Path) -> None:
 
 
 def _add_missing(connection, plan: dict, table: str, key: str) -> dict:
-    """Add the keys of sales_daily that the table lacks, with empty values.
-
-    An unmapped table is built from the keys of sales_daily.
+    """Add the keys of sales_daily that the table lacks, with empty values and
+    is_added true. An unmapped table is built from the keys of sales_daily, so
+    every row of it is added.
     """
     mapped = table in plan["tables"]
     before = connection.execute(f"SELECT count(*) FROM derive_{table}").fetchone()[0]
     connection.execute(
-        f"INSERT INTO derive_{table} ({key}) SELECT DISTINCT {key} FROM {_SALES} "
+        f"INSERT INTO derive_{table} ({key}, is_added) "
+        f"SELECT DISTINCT {key}, true FROM {_SALES} "
         f"WHERE {key} IS NOT NULL AND {key} NOT IN "
         f"(SELECT {key} FROM derive_{table} WHERE {key} IS NOT NULL) ORDER BY {key}"
     )
