@@ -143,11 +143,11 @@ def test_limit_falls_back_to_the_log_in_runner_temp(fakes):
 # report
 
 
-def report(fakes, kind, limited="false", note="", run_id=RUN_ID):
+def report(fakes, kind, limited="false", note="", run_id=RUN_ID, number="7"):
     env = {
         "GH_TOKEN": WORKFLOW_TOKEN,
         "KIND": kind,
-        "NUMBER": "7",
+        "NUMBER": number,
         "RUN_ID": run_id,
         "LIMITED": limited,
         "LIMIT_NOTE": note,
@@ -232,14 +232,16 @@ def test_report_on_another_failure_of_a_fix_run(fakes):
 
 @pytest.mark.parametrize("kind", ["implement", "fix"])
 @pytest.mark.parametrize("limited", ["true", "false"])
-def test_report_accepts_an_eleven_digit_run_id(fakes, kind, limited):
+def test_report_accepts_an_eleven_digit_run_id_and_number(fakes, kind, limited):
     # Codex on #49: a run id limited to ten digits made every report exit unposted.
-    code, _, calls, text = report(fakes, kind, limited, run_id="12345678901")
+    code, _, calls, text = report(
+        fakes, kind, limited, run_id="12345678901", number="12345678902"
+    )
 
     assert code == 0, text
-    assert f"https://github.com/{REPO}/actions/runs/12345678901" in comment_body(
-        writes(calls)[0]
-    )
+    note = writes(calls)[0]
+    assert note["path"] == f"repos/{REPO}/issues/12345678902/comments"
+    assert f"https://github.com/{REPO}/actions/runs/12345678901" in note["args"][-1]
 
 
 @pytest.mark.parametrize("run_id", ["", "12a", "1" * 21])
