@@ -3,7 +3,7 @@ import pytest
 import yaml
 
 from server.tools.actions import apply_plan_in
-from server.tools.validate import validate_clean
+from server.tools.validate import _figures, validate_clean
 
 PLAN = {
     "version": 1,
@@ -100,6 +100,7 @@ def test_correct_output_passes(clean):
         "date_in_calendar",
         "row_counts",
         "unit_totals",
+        "log_matches_plan",
     ]
     assert all(c["sql"] for c in result["checks"])
 
@@ -142,6 +143,25 @@ def test_units_changed_without_log_fails_unit_totals(clean):
     edit(clean, "sales_daily", "SELECT * REPLACE (units_sold + 1 AS units_sold) FROM t")
     result = validate_clean(str(clean))
     assert failed(result) == {"unit_totals"}
+
+
+def test_missing_log_entries_fail_log_check(clean):
+    log = clean / "cleaning_log.csv"
+    lines = log.read_text().splitlines()
+    kept = [x for x in lines if not x.startswith(("grams,", "returns,"))]
+    assert len(kept) == len(lines) - 2
+    log.write_text("\n".join(kept) + "\n")
+    result = validate_clean(str(clean))
+    assert failed(result) == {"log_matches_plan"}
+    check = result["checks"][-1]
+    assert check["count"] == 2
+    assert {x["fix_id"] for x in check["samples"]} == {"grams", "returns"}
+
+
+def test_row_counts_are_compared_exactly():
+    big = 1_000_000_000
+    assert not _figures("row_counts", big, big - 1, "", exact=True)["passed"]
+    assert _figures("row_counts", big, big, "", exact=True)["passed"]
 
 
 def test_samples_are_capped_at_20(clean):

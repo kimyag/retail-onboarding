@@ -72,8 +72,13 @@ def _parent_check(connection, out: Path, name, column, parent, parent_column) ->
     return _result(connection, name, f"SELECT count(*) FROM ({sql})", sql)
 
 
-def _figures(name: str, expected: float, actual: float, sql: str, **extra) -> dict:
-    ok = math.isclose(expected, actual, rel_tol=1e-9, abs_tol=1e-6)
+def _figures(
+    name: str, expected: float, actual: float, sql: str, exact: bool = False, **extra
+) -> dict:
+    if exact:
+        ok = expected == actual
+    else:
+        ok = math.isclose(expected, actual, rel_tol=1e-9, abs_tol=1e-6)
     sample = {"expected": expected, "actual": actual, **extra}
     return {
         "name": name,
@@ -89,8 +94,34 @@ def _read_log(path: Path) -> list[dict]:
         return list(csv.DictReader(file))
 
 
-def _raw_figures(plan: dict, raw_dir: Path) -> tuple[int, float]:
-    """Return the raw row count and the raw units, after the plan's fixes.
+def _log_key(entry: dict) -> tuple:
+    return (entry["fix_id"], entry["type"], int(entry["rows_affected"]))
+
+
+def _log_check(replayed: list[dict], recorded: list[dict]) -> dict:
+    """Pass when the recorded log holds exactly the entries the replay made."""
+    expected = [_log_key(e) for e in replayed]
+    actual = [_log_key(e) for e in recorded]
+    missing = [k for k in expected if k not in actual]
+    extra = [k for k in actual if k not in expected]
+    samples = [
+        {"problem": problem, "fix_id": k[0], "type": k[1], "rows_affected": k[2]}
+        for problem, keys in (("missing from log", missing), ("not in plan", extra))
+        for k in keys
+    ][:SAMPLE_LIMIT]
+    count = len(missing) + len(extra)
+    return {
+        "name": "log_matches_plan",
+        "passed": count == 0,
+        "count": count,
+        "samples": samples,
+        "sql": "replay of the plan's fixes on the mapped raw sales_daily",
+    }
+
+
+def _raw_figures(plan: dict, raw_dir: Path) -> tuple[int, float, list[dict]]:
+    """Return the raw row count, the raw units after the plan's fixes, and the
+    log entries the replayed fixes produce.
 
     The fixes are replayed on the mapped raw sales, so the unit total follows
     the plan, not the output files.
@@ -104,14 +135,14 @@ def _raw_figures(plan: dict, raw_dir: Path) -> tuple[int, float]:
             raw_rows = connection.execute(
                 f"SELECT count(*) FROM read_parquet({_literal(str(mapped))})"
             ).fetchone()[0]
-            apply_fixes(connection, mapped, plan)
+            replayed = apply_fixes(connection, mapped, plan)
             units = connection.execute(
                 f"SELECT coalesce(sum({UNITS}), 0) "
                 f"FROM read_parquet({_literal(str(mapped))})"
             ).fetchone()[0]
     finally:
         connection.close()
-    return raw_rows, units
+    return raw_rows, units, replayed
 
 
 def validate_clean(output_dir: str) -> dict:
@@ -128,7 +159,7 @@ def validate_clean(output_dir: str) -> dict:
         return {"error": f"{out} is missing {missing}. Run apply_plan first."}
     try:
         plan = load_plan(out / "cleaning_plan.yaml")
-        raw_rows, raw_units = _raw_figures(plan, _resolve_raw_dir(plan))
+        raw_rows, raw_units, replayed = _raw_figures(plan, _resolve_raw_dir(plan))
         log = _read_log(out / "cleaning_log.csv")
     except (PlanError, KeyError) as error:
         return {"error": f"Could not read the plan or the log: {error}"}
@@ -156,6 +187,7 @@ def validate_clean(output_dir: str) -> dict:
             raw_rows - removed + filled,
             actual_rows,
             f"SELECT count(*) FROM {sales}",
+            exact=True,
             raw_rows=raw_rows,
             logged_removed=removed,
             logged_filled=filled,
@@ -169,4 +201,5 @@ def validate_clean(output_dir: str) -> dict:
             f"SELECT sum({UNITS}) FROM {sales}",
         )
     )
+    checks.append(_log_check(replayed, log))
     return {"passed": all(c["passed"] for c in checks), "checks": checks}
