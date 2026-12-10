@@ -1,0 +1,159 @@
+import duckdb
+import pytest
+import yaml
+
+from server.tools.actions import apply_plan_in
+from server.tools.validate import validate_clean
+
+PLAN = {
+    "version": 1,
+    "dataset": "toy",
+    "raw_dir": "RAW",
+    "sources": {"sales": "s.csv", "items": "i.csv", "shops": "h.csv", "days": "d.csv"},
+    "tables": {
+        "sales_daily": {
+            "source": "sales",
+            "columns": {
+                "date": {"from": "day", "type": "date"},
+                "store_id": {"from": "shop"},
+                "sku_id": {"from": "item"},
+                "units_sold": {"from": "units"},
+            },
+        },
+        "product": {"source": "items", "columns": {"sku_id": {"from": "item"}}},
+        "store": {"source": "shops", "columns": {"store_id": {"from": "shop"}}},
+        "calendar": {
+            "source": "days",
+            "columns": {"date": {"from": "day", "type": "date"}},
+        },
+    },
+    "fixes": [
+        {
+            "id": "dupes",
+            "type": "drop_duplicates",
+            "check": "check_duplicates",
+            "reason": "exact repeat",
+        },
+        {
+            "id": "returns",
+            "type": "split_returns",
+            "check": "find_negative_sales",
+            "reason": "returns",
+        },
+        {
+            "id": "grams",
+            "type": "scale_value",
+            "column": "units_sold",
+            "factor": 0.001,
+            "where": "store_id = '2'",
+            "check": "find_spikes",
+            "reason": "grams",
+        },
+    ],
+    "options": {"fill_missing_days_with_zero": False},
+}
+
+
+@pytest.fixture
+def clean(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "s.csv").write_text(
+        "day,shop,item,units\n"
+        "2024-02-01,1,a,5\n2024-02-01,1,a,5\n2024-02-02,1,a,-2\n"
+        "2024-02-01,2,b,3000\n"
+    )
+    (raw / "i.csv").write_text("item\na\nb\n")
+    (raw / "h.csv").write_text("shop\n1\n2\n")
+    (raw / "d.csv").write_text("day\n2024-02-01\n2024-02-02\n")
+    plan = {**PLAN, "raw_dir": str(raw)}
+    path = tmp_path / "plan.yaml"
+    path.write_text(yaml.safe_dump(plan))
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    out = runs / "r1"
+    assert "error" not in apply_plan_in(str(path), str(out), runs)
+    return out
+
+
+def edit(out, table, sql):
+    """Rewrite a parquet file with a SELECT over it (the name `t`)."""
+    file = out / f"{table}.parquet"
+    duckdb.sql(
+        f"COPY (WITH t AS (SELECT * FROM '{file}') {sql}) TO '{file}.new' "
+        "(FORMAT parquet)"
+    )
+    (out / f"{table}.parquet.new").replace(file)
+
+
+def failed(result):
+    return {c["name"] for c in result["checks"] if not c["passed"]}
+
+
+def test_correct_output_passes(clean):
+    result = validate_clean(str(clean))
+    assert result["passed"], result
+    assert [c["name"] for c in result["checks"]] == [
+        "unique_keys",
+        "sku_in_product",
+        "store_in_store",
+        "date_in_calendar",
+        "row_counts",
+        "unit_totals",
+    ]
+    assert all(c["sql"] for c in result["checks"])
+
+
+def test_duplicate_key_fails_unique_keys(clean):
+    edit(clean, "product", "SELECT * FROM t UNION ALL SELECT * FROM t")
+    result = validate_clean(str(clean))
+    assert not result["passed"]
+    assert failed(result) == {"unique_keys"}
+    check = result["checks"][0]
+    assert check["count"] == 2
+    assert check["samples"][0]["table_name"] == "product"
+
+
+def test_missing_sku_fails_parent_check(clean):
+    edit(clean, "product", "SELECT * FROM t WHERE sku_id <> 'b'")
+    result = validate_clean(str(clean))
+    assert failed(result) == {"sku_in_product"}
+    check = result["checks"][1]
+    assert check["count"] == 1
+    assert check["samples"][0]["sku_id"] == "b"
+
+
+def test_missing_store_and_date_fail(clean):
+    edit(clean, "store", "SELECT * FROM t WHERE store_id <> '2'")
+    edit(clean, "calendar", "SELECT * FROM t WHERE date <> DATE '2024-02-02'")
+    assert failed(validate_clean(str(clean))) == {"store_in_store", "date_in_calendar"}
+
+
+def test_row_lost_without_log_fails_row_counts(clean):
+    edit(clean, "sales_daily", "SELECT * FROM t WHERE sku_id <> 'b'")
+    result = validate_clean(str(clean))
+    assert "row_counts" in failed(result)
+    sample = result["checks"][4]["samples"][0]
+    assert sample["expected"] == 3
+    assert sample["actual"] == 2
+
+
+def test_units_changed_without_log_fails_unit_totals(clean):
+    edit(clean, "sales_daily", "SELECT * REPLACE (units_sold + 1 AS units_sold) FROM t")
+    result = validate_clean(str(clean))
+    assert failed(result) == {"unit_totals"}
+
+
+def test_samples_are_capped_at_20(clean):
+    edit(
+        clean,
+        "sales_daily",
+        "SELECT * REPLACE (CAST(i AS VARCHAR) AS sku_id) FROM t, range(30) r(i)",
+    )
+    check = validate_clean(str(clean))["checks"][1]
+    assert check["count"] == 30
+    assert len(check["samples"]) == 20
+
+
+def test_missing_files_give_error(tmp_path):
+    assert "apply_plan" in validate_clean(str(tmp_path))["error"]
