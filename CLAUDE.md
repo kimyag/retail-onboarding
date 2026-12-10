@@ -9,7 +9,7 @@
 For local Claude Code sessions with the owner. In GitHub Actions, Claude follows AGENTS.md and its task prompt instead.
 
 - When a change makes a sentence in the docs wrong, fix it in the same pull request without asking.
-- The owner merges. Never push to main, force-push or merge. After opening a pull request, stop, and comment `@codex review` only when asked.
+- Never push to main, force-push or merge. The owner merges, and merge.yml merges Claude's pull requests that Codex and every check passed (docs/automation.md). After opening a pull request, stop, and comment `@codex review` only when asked.
 - When a review finds something that would break a normal run, fix it in the same pull request. List rare edge cases for the owner and collect them in one follow-up issue instead. Answer each fixed review comment with one line on the fix and resolve the thread.
 - Ask before deleting files or folders.
 - Never print, echo or store a token: not in the transcript, a file in the repository or a commit. The owner pastes tokens in their own terminal. Secrets live only in the `agents` environment, never as repository secrets.
