@@ -1,11 +1,15 @@
-# Starts the next issue when nothing else is in progress: adds implement-ready to the first open issue
-# whose "Depends on" issues are all closed. See docs/automation.md.
+# Starts the next issue when nothing else is in progress and CI on main passed: adds implement-ready to
+# the first open issue whose "Depends on" issues are all closed. Pauses when a phase is complete. See
+# docs/automation.md.
 name: Queue
 
 on:
-  # A pull request merged into main is a push to main. A pull_request event would run on the
-  # pull request's merge ref, which the agents environment refuses.
-  push:
+  # CI finished on main, for example after a merge. The queue starts an issue only once CI on main's
+  # head commit passed, so it waits for this rather than running on the push itself. A pull_request
+  # event would run on the pull request's merge ref, which the agents environment refuses.
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
   issues:
     types: [closed]
@@ -14,21 +18,27 @@ on:
 
 permissions: {}
 
-# A merge that closes an issue sends both events. Runs go one at a time, so the second one sees the
-# label the first one added.
+# A merge that closes an issue sends an issue event and, once CI on main finishes, a workflow_run event.
+# Runs go one at a time, so a later run sees the label an earlier one added.
 concurrency:
   group: queue
   cancel-in-progress: false
 
 jobs:
   start-next:
-    if: vars.AUTO_QUEUE == 'true'
+    if: >-
+      vars.AUTO_QUEUE == 'true' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # AGENT_PAT lives in the agents environment, which only releases it to jobs on main.
     environment: agents
     permissions:
       contents: read
+      # The workflow's own token reads CI's runs on main and posts the queue's comments.
+      actions: read
+      issues: write
+      pull-requests: write
     steps:
       - name: Check out main
         uses: actions/checkout@v7
@@ -36,9 +46,12 @@ jobs:
           persist-credentials: false
 
       # A label added with the workflow's own token would not start claude-implement.yml. One added
-      # with AGENT_PAT, from the owner's account, does. This job runs only the loop script from main.
+      # with AGENT_PAT, from the owner's account, does; AGENT_PAT also sets AUTO_QUEUE to false at the
+      # end of a phase. The comments use the workflow's own token, so they come from
+      # github-actions[bot] and GitHub notifies the owner. This job runs only the loop script from main.
       - name: Start the next issue
         env:
           GH_TOKEN: ${{ secrets.AGENT_PAT }}
+          BOT_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: python3 .github/scripts/agentloop.py queue

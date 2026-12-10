@@ -37,7 +37,10 @@ if args[:1] == ["api"]:
 else:
     method, path = "CLI", ""
 with open(os.environ["FAKE_GH_LOG"], "a") as log:
-    log.write(json.dumps({{"method": method, "path": path, "args": args}}) + "\\n")
+    # The token shows which account a call acts as.
+    token = os.environ.get("GH_TOKEN")
+    call = {{"method": method, "path": path, "args": args, "token": token}}
+    log.write(json.dumps(call) + "\\n")
 if args[:2] == ["pr", "create"]:
     with open(os.environ["FAKE_GH_BODY"], "w") as body:
         body.write(sys.stdin.read())
