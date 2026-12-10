@@ -29,3 +29,12 @@ def test_notebook_runs_on_small_data(raw_dir, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "train.csv" in out
     assert "dates with no sales in any store" in out
+
+
+def test_notebook_skips_row_count_for_non_table_files(raw_dir, monkeypatch, capsys):
+    (raw_dir / "notes.txt").write_text("not data\n")
+    monkeypatch.setenv("RAW_DATA_DIR", str(raw_dir))
+    runpy.run_path(str(NOTEBOOK), run_name="__main__")
+    out = capsys.readouterr().out
+    assert "notes.txt: 9 bytes, not a table" in out
+    assert "train.csv" in out

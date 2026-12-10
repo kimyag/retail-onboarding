@@ -11,29 +11,20 @@
 #
 # What the raw Favorita sample looks like, and the real problems in it, with counts.
 # Nothing is cleaned here. The data is read through `server.db.connect_raw` from the
-# folder named by `RAW_DATA_DIR`.
+# folder named by `RAW_DATA_DIR`. The queries live in `server.exploration`.
 
 # %%
 import os
-from collections import defaultdict
 from datetime import date
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 
+from server import exploration
 from server.db import connect_raw
 
 raw_dir = Path(os.environ["RAW_DATA_DIR"])
 con = connect_raw(raw_dir)
-
-DAY = "CAST(date AS DATE)"
-UNITS = "CAST(unit_sales AS DOUBLE)"
-EMPTY_PROMO = "(onpromotion IS NULL OR trim(CAST(onpromotion AS VARCHAR)) = '')"
-
-
-def query(sql):
-    """Run a read-only query and return its rows."""
-    return con.execute(sql).fetchall()
 
 
 def show(rows):
@@ -46,19 +37,15 @@ def show(rows):
 # ## Files and sizes
 
 # %%
-for path in sorted(p for p in raw_dir.iterdir() if p.is_file()):
-    count = query(f'SELECT count(*) FROM "{path.stem}"')[0][0]
-    print(f"{path.name}: {path.stat().st_size} bytes, {count} rows")
+for name, size, count in exploration.file_summaries(con, raw_dir):
+    rows = "not a table" if count is None else f"{count} rows"
+    print(f"{name}: {size} bytes, {rows}")
 
 # %% [markdown]
 # ## Sales over time per store
 
 # %%
-by_store = defaultdict(list)
-for store, day, units in query(
-    f"SELECT store_nbr, {DAY}, sum({UNITS}) FROM train GROUP BY ALL ORDER BY 2"
-):
-    by_store[store].append((day, units))
+by_store = exploration.daily_sales_by_store(con)
 fig, ax = plt.subplots(figsize=(10, 4))
 for store, points in by_store.items():
     ax.plot(*zip(*points), label=str(store), linewidth=0.7)
@@ -75,11 +62,7 @@ plt.show()
 # ## Problem 1: zero-sale rows are left out
 
 # %%
-present, expected = query(
-    "SELECT sum(n), sum(span) FROM ("
-    f" SELECT count(*) AS n, date_diff('day', min({DAY}), max({DAY})) + 1 AS span"
-    " FROM train GROUP BY store_nbr, item_nbr)"
-)[0]
+present, expected = exploration.missing_store_item_days(con)
 print(f"{expected - present} store-item days missing between first and last sale")
 print(f"({present} rows present, {expected} expected)")
 
@@ -91,33 +74,19 @@ print(f"({present} rows present, {expected} expected)")
 # ## Problem 2: negative unit sales (returns)
 
 # %%
-print(
-    query(f"SELECT count(*), min({UNITS}) FROM train WHERE {UNITS} < 0")[0],
-    "(negative rows, lowest value)",
-)
+print(exploration.negative_sales(con), "(negative rows, lowest value)")
 
 # %% [markdown]
 # ## Problem 3: fractional unit sales (items sold by weight)
 
 # %%
-print(
-    query(
-        f"SELECT count(*), count(DISTINCT item_nbr) FROM train"
-        f" WHERE {UNITS} <> round({UNITS})"
-    )[0],
-    "(fractional rows, items)",
-)
+print(exploration.fractional_sales(con), "(fractional rows, items)")
 
 # %% [markdown]
 # ## Problem 4: the promo flag is empty for early dates
 
 # %%
-promo = query(
-    f"SELECT strftime({DAY}, '%Y-%m'),"
-    f" 100.0 * avg(CASE WHEN {EMPTY_PROMO} THEN 1 ELSE 0 END),"
-    f" sum(CASE WHEN {EMPTY_PROMO} THEN 1 ELSE 0 END)"
-    " FROM train GROUP BY 1 ORDER BY 1"
-)
+promo = exploration.empty_promo_by_month(con)
 print(sum(row[2] for row in promo), "rows with an empty promo flag")
 fig, ax = plt.subplots(figsize=(10, 3))
 ax.plot([row[0] for row in promo], [row[1] for row in promo])
@@ -135,11 +104,7 @@ plt.show()
 # ## Problem 5: dates missing for every store
 
 # %%
-missing = query(
-    f"SELECT CAST(d AS DATE) FROM (SELECT unnest(generate_series(min({DAY}),"
-    f" max({DAY}), INTERVAL 1 DAY)) AS d FROM train)"
-    f" WHERE CAST(d AS DATE) NOT IN (SELECT {DAY} FROM train) ORDER BY 1"
-)
+missing = exploration.dates_missing_for_all_stores(con)
 print(len(missing), "dates with no sales in any store")
 show(missing)
 
@@ -150,7 +115,7 @@ show(missing)
 # ## Problem 6: stores that open partway through the period
 
 # %%
-openings = query(f"SELECT store_nbr, min({DAY}) FROM train GROUP BY 1 ORDER BY 2, 1")
+openings = exploration.store_openings(con)
 start = openings[0][1]
 late = [row for row in openings if row[1] > start]
 print(len(late), "stores whose first sale is after", start)
@@ -170,11 +135,7 @@ plt.show()
 # ## Problem 7: the earthquake of 16 April 2016
 
 # %%
-quake = query(
-    f"SELECT {DAY}, sum({UNITS}) FROM train"
-    f" WHERE {DAY} BETWEEN DATE '2016-03-01' AND DATE '2016-06-30'"
-    " GROUP BY 1 ORDER BY 1"
-)
+quake = exploration.daily_sales_between(con, "2016-03-01", "2016-06-30")
 print(len(quake), "days with sales between 2016-03-01 and 2016-06-30")
 fig, ax = plt.subplots(figsize=(10, 3))
 ax.plot([row[0] for row in quake], [row[1] for row in quake])
