@@ -13,6 +13,7 @@ from pathlib import Path
 import duckdb
 
 from server.db import _GLOB_ESCAPES
+from server.derive import derive_tables
 from server.fixes import REMOVING, apply_fixes
 from server.plan import KEYS, STANDARD_TABLES, PlanError, load_plan
 from server.tools.actions import _literal, _mapped_query, _resolve_raw_dir
@@ -56,9 +57,7 @@ def _unique_keys(connection, out: Path) -> dict:
         f"GROUP BY {', '.join(keys)} HAVING count(*) > 1"
         for table, keys in KEYS.items()
     )
-    return _result(
-        connection, "unique_keys", f"SELECT count(*) FROM ({sql})", sql
-    )
+    return _result(connection, "unique_keys", f"SELECT count(*) FROM ({sql})", sql)
 
 
 def _parent_check(connection, out: Path, name, column, parent, parent_column) -> dict:
@@ -170,12 +169,15 @@ def _raw_figures(plan: dict, raw_dir: Path) -> tuple[int, float, list[dict]]:
     try:
         with tempfile.TemporaryDirectory() as folder:
             mapped = Path(folder) / "sales_daily.parquet"
-            query = _mapped_query(connection, plan, raw_dir, "sales_daily")
-            connection.execute(f"COPY ({query}) TO {_literal(str(mapped))}")
+            targets = {t: Path(folder) / f"{t}.parquet" for t in STANDARD_TABLES}
+            for table, target in targets.items():
+                query = _mapped_query(connection, plan, raw_dir, table)
+                connection.execute(f"COPY ({query}) TO {_literal(str(target))}")
             raw_rows = connection.execute(
                 f"SELECT count(*) FROM read_parquet({_literal(str(mapped))})"
             ).fetchone()[0]
             replayed = apply_fixes(connection, mapped, plan)
+            replayed += derive_tables(connection, plan, targets)
             units = connection.execute(
                 f"SELECT coalesce(sum({UNITS}), 0) "
                 f"FROM read_parquet({_literal(str(mapped))})"

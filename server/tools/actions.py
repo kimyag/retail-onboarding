@@ -12,6 +12,7 @@ from pathlib import Path
 import duckdb
 
 from server.db import _GLOB_ESCAPES
+from server.derive import derive_tables
 from server.fixes import REMOVING, apply_fixes, write_log
 from server.plan import (
     FALSE_BY_DEFAULT,
@@ -96,7 +97,8 @@ def apply_plan_in(plan_path: str, output_dir: str, runs_dir: str | Path) -> dict
     Writes sales_daily, product, store and calendar as Parquet files in
     output_dir, a copy of the plan as cleaning_plan.yaml, and the raw files the
     plan does not use, unchanged, in output_dir/extras/. Every fix is logged in
-    cleaning_log.csv. output_dir must be under runs/.
+    cleaning_log.csv, with the derived columns and the unmapped tables (see
+    server/derive.py). output_dir must be under runs/.
     """
     try:
         plan = load_plan(plan_path)
@@ -128,7 +130,8 @@ def _destination(out: Path, *parts: str) -> Path:
 def _mapped_query(connection, plan: dict, raw_dir: Path, table: str) -> str:
     """Return the SQL that maps the raw source of a table to its standard columns.
 
-    A table the plan does not map gives an empty result with the standard columns.
+    A table the plan does not map gives an empty result with the standard columns;
+    derive_tables then builds it.
     """
     columns = STANDARD_TABLES[table]
     spec = plan["tables"].get(table)
@@ -179,6 +182,8 @@ def _apply(plan: dict, plan_path: Path, raw_dir: Path, out: Path) -> dict:
                 raise PlanError(f"Table {table}: a value does not convert: {error}")
             if table == "sales_daily":
                 log = apply_fixes(connection, target, plan)
+        log += derive_tables(connection, plan, targets)
+        for table, target in targets.items():
             rows[table] = connection.execute(
                 "SELECT count(*) FROM read_parquet("
                 f"{_literal(str(target).translate(_GLOB_ESCAPES))})"

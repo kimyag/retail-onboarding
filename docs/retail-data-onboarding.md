@@ -138,8 +138,8 @@ The server is written in Python with the official MCP SDK and DuckDB. It has fou
 | find_spikes | Retail check | table, quantity column, factor | Values far above the item's normal level, such as a ×100 error |
 | check_join_coverage | Retail check | child table, parent table, key | Keys in one table that are missing from the other, such as sold items with no product record |
 | check_units | Retail check | table, quantity column | Items with fractional quantities, which suggests sale by weight |
-| apply_plan | Action | path to cleaning plan | The four standard tables as Parquet files, plus the cleaning log |
-| validate_clean | Action | output folder | Pass or fail for each check: unique keys, row counts that reconcile, unit totals equal to raw totals minus logged removals, every key present in its parent table |
+| apply_plan | Action | plan_path (the cleaning plan file), output_dir (a new folder under runs/) | The four standard tables as Parquet files (with the derived columns, and any table the plan does not map built from sales_daily), cleaning_plan.yaml, cleaning_log.csv and an extras/ folder for unused raw files. Returns the row counts, or {"error"} naming the key to change |
+| validate_clean | Action | output_dir (the folder apply_plan wrote) | Pass or fail for each check: unique_keys, sku_in_product, store_in_store, date_in_calendar (every key present in its parent table), row_counts that reconcile, unit_totals equal to raw totals minus logged removals, and log_matches_plan (the cleaning log holds exactly the entries a replay of the plan makes) |
 | save_mapping | Memory | client column, sample values, target column, reason | Confirmation |
 | search_mappings | Memory | client column, sample values | The closest past mappings, with their reasons |
 
