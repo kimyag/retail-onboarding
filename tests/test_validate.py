@@ -56,6 +56,11 @@ PLAN = {
 
 @pytest.fixture
 def clean(tmp_path):
+    return make_clean(tmp_path)
+
+
+def make_clean(tmp_path, plan=PLAN):
+    """Apply plan to the toy raw data under tmp_path; return the output folder."""
     raw = tmp_path / "raw"
     raw.mkdir()
     (raw / "s.csv").write_text(
@@ -66,7 +71,7 @@ def clean(tmp_path):
     (raw / "i.csv").write_text("item\na\nb\n")
     (raw / "h.csv").write_text("shop\n1\n2\n")
     (raw / "d.csv").write_text("day\n2024-02-01\n2024-02-02\n")
-    plan = {**PLAN, "raw_dir": str(raw)}
+    plan = {**plan, "raw_dir": str(raw)}
     path = tmp_path / "plan.yaml"
     path.write_text(yaml.safe_dump(plan))
     runs = tmp_path / "runs"
@@ -156,6 +161,31 @@ def test_missing_log_entries_fail_log_check(clean):
     check = result["checks"][-1]
     assert check["count"] == 2
     assert {x["fix_id"] for x in check["samples"]} == {"grams", "returns"}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"type": "set_flag", "flag": "stockout_suspect"},
+        {"type": "drop_rows"},
+    ],
+    ids=["set_flag", "drop_rows"],
+)
+def test_a_fix_that_affects_no_rows_passes(tmp_path, extra):
+    # No sale is in store 9, so the fix affects 0 rows and the log records 0.
+    nothing = {
+        "id": "nothing",
+        "where": "store_id = '9'",
+        "check": "check_duplicates",
+        "reason": "no row matches",
+        **extra,
+    }
+    out = make_clean(tmp_path, {**PLAN, "fixes": PLAN["fixes"] + [nothing]})
+    assert f"nothing,{extra['type']},0," in (out / "cleaning_log.csv").read_text()
+
+    result = validate_clean(str(out))
+
+    assert result["passed"], failed(result)
 
 
 def test_changed_reason_or_source_check_fails_log_check(clean):

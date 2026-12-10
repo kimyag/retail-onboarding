@@ -107,12 +107,17 @@ def _log_columns(path: Path) -> list[str]:
         return next(csv.reader(file), [])
 
 
+def _log_text(value) -> str:
+    """A replayed log value as the log writes it: 0 stays "0", only None is empty."""
+    return "" if value is None else str(value)
+
+
 def _log_sql(replayed: list[dict], path: Path) -> str:
     """The query that lists replayed entries the log lacks, and logged entries
     the replay did not make, comparing all five log fields."""
     names = ", ".join(LOG_FIELDS)
     rows = ", ".join(
-        "(" + ", ".join(_literal(str(e.get(f) or "")) for f in LOG_FIELDS) + ")"
+        "(" + ", ".join(_literal(_log_text(e.get(f))) for f in LOG_FIELDS) + ")"
         for e in replayed
     )
     nulls = ", ".join(["NULL"] * len(LOG_FIELDS))
