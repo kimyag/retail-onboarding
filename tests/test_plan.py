@@ -175,3 +175,34 @@ def test_output_must_be_under_runs(setup):
         assert "under" in apply_plan_in(str(path), str(target), runs)["error"]
     assert digest(raw).keys() == {"s.csv", "i.csv", "oil.csv"}
     assert "under" in apply_plan(str(path), str(runs / "o"))["error"]
+
+
+def test_symlinked_destination_is_refused(setup):
+    raw, path, runs, _ = setup
+    before = digest(raw)
+    out = runs / "toy" / "r1"
+    out.mkdir(parents=True)
+    (out / "cleaning_plan.yaml").symlink_to(raw / "s.csv")
+    result = apply_plan_in(str(path), str(out), runs)
+    assert "symlink" in result["error"]
+    assert digest(raw) == before
+
+
+def test_symlinked_extras_is_refused(setup):
+    raw, path, runs, _ = setup
+    before = digest(raw)
+    out = runs / "toy" / "r1"
+    (out / "extras").mkdir(parents=True)
+    (out / "extras" / "oil.csv").symlink_to(raw / "oil.csv")
+    result = apply_plan_in(str(path), str(out), runs)
+    assert "symlink" in result["error"]
+    assert digest(raw) == before
+
+
+def test_output_folder_with_glob_characters(setup):
+    _, path, runs, _ = setup
+    (runs / "client1" / "r1").mkdir(parents=True)
+    out = runs / "client[1]" / "r1"
+    result = apply_plan_in(str(path), str(out), runs)
+    assert "error" not in result, result
+    assert result["rows"]["sales_daily"] == 2

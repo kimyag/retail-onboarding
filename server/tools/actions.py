@@ -109,14 +109,30 @@ def apply_plan_in(plan_path: str, output_dir: str, runs_dir: str | Path) -> dict
         return {"error": f"Could not apply the mapping: {error}"}
 
 
+def _destination(out: Path, *parts: str) -> Path:
+    """Return out/parts, refusing a symlink or a path that leaves out."""
+    path = out.joinpath(*parts)
+    current = out
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            raise PlanError(f"output path is a symlink: {current}")
+    if out not in path.resolve().parents:
+        raise PlanError(f"output path leaves output_dir: {path}")
+    return path
+
+
 def _apply(plan: dict, plan_path: Path, raw_dir: Path, out: Path) -> dict:
     out.mkdir(parents=True, exist_ok=True)
+    out = out.resolve()
+    targets = {t: _destination(out, f"{t}.parquet") for t in STANDARD_TABLES}
+    plan_copy = _destination(out, "cleaning_plan.yaml")
     connection = duckdb.connect(config={"temp_directory": ""})
     try:
         rows = {}
         for table, columns in STANDARD_TABLES.items():
             spec = plan["tables"].get(table)
-            target = out / f"{table}.parquet"
+            target = targets[table]
             if spec is None:
                 select = ", ".join(
                     f"{_expression(table, c, None)} AS {_quote(c)}" for c in columns
@@ -150,18 +166,20 @@ def _apply(plan: dict, plan_path: Path, raw_dir: Path, out: Path) -> dict:
             except duckdb.ConversionException as error:
                 raise PlanError(f"Table {table}: a value does not convert: {error}")
             rows[table] = connection.execute(
-                f"SELECT count(*) FROM read_parquet({_literal(str(target))})"
+                "SELECT count(*) FROM read_parquet("
+                f"{_literal(str(target).translate(_GLOB_ESCAPES))})"
             ).fetchall()[0][0]
     finally:
         connection.close()
 
-    if plan_path.resolve() != (out / "cleaning_plan.yaml").resolve():
-        shutil.copy2(plan_path, out / "cleaning_plan.yaml")
+    if plan_path.resolve() != plan_copy.resolve():
+        shutil.copy2(plan_path, plan_copy)
     used = set(plan["sources"][t["source"]] for t in plan["tables"].values())
     extras = []
     for path in sorted(raw_dir.iterdir()):
         if path.is_file() and path.name not in used:
-            (out / "extras").mkdir(exist_ok=True)
-            shutil.copy2(path, out / "extras" / path.name)
+            destination = _destination(out, "extras", path.name)
+            destination.parent.mkdir(exist_ok=True)
+            shutil.copy2(path, destination)
             extras.append(path.name)
     return {"output_dir": str(out), "rows": rows, "extras": extras}
