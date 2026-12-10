@@ -43,7 +43,7 @@ This document uses these terms in the meanings below.
 
 The main dataset is Favorita, a grocery chain in Ecuador, published on Kaggle for a 2017 sales forecasting competition. It plays the "new client." It is counted per SKU, per store, per day, like most retail planning data, and it arrives as several files, like a real client delivery.
 
-**Files:** sales (date, store, item, unit sales, promo flag), items, stores, transactions, oil price, and holidays and events. It covers 54 stores, about 4,000 items and January 2013 to August 2017, with about 125 million sales rows. The project uses a sample: a few stores and one year.
+**Files:** sales (date, store, item, unit sales, promo flag), items, stores, transactions, oil price, and holidays and events. It covers 54 stores, about 4,000 items and January 2013 to August 2017, with about 125 million sales rows. The project uses a sample: five stores from January 2014 to June 2016. This window covers the real problems listed below.
 
 **Real problems already in the data:**
 
@@ -57,7 +57,7 @@ The main dataset is Favorita, a grocery chain in Ecuador, published on Kaggle fo
 
 **Planted faults:** copy the sample and add 6 to 8 faults at known places. Examples: one store's day repeated twice, a store code that changes partway, one day's quantities multiplied by 100, a block of item codes missing from the items table, a date column in a different format, and a two-week gap for one store. An answer key file records each fault: its type, table and rows.
 
-**Reuse test:** run the same server and skill, with no changes, on a sample of M5. M5 is Walmart data from another Kaggle competition: 3,049 products, 10 stores and 1,941 days. It has a different shape, with one column per day and separate calendar and price files. If the run works on both datasets, the skill is reusable.
+**Reuse test:** run the same server and skill, with no changes, on a sample of M5, with two stores from different states. M5 is Walmart data from another Kaggle competition: 3,049 products, 10 stores and 1,941 days. It has a different shape, with one column per day and separate calendar and price files. If the run works on both datasets, the skill is reusable.
 
 ## Standard data model
 
