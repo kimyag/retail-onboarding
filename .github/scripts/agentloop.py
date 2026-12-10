@@ -9,6 +9,7 @@ See docs/automation.md.
               commit, check, write a patch.
   publish-pr  claude-implement.yml: apply the patch, push a new branch, open the PR.
   push-fix    claude-fix.yml: apply the patch on the PR's branch and push it.
+  queue       queue.yml: add implement-ready to the next issue that is ready.
 
 Inputs come from environment variables. Results go to $GITHUB_OUTPUT.
 """
@@ -40,6 +41,14 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 NUMBER_RE = re.compile(r"^[0-9]{1,10}$")
 BRANCH_RE = re.compile(r"^claude/[A-Za-z0-9._/-]{1,200}$")
 MENTION_RE = re.compile(r"@(?=[A-Za-z0-9-])")
+# The queue never starts an issue with one of these labels.
+QUEUE_SKIP_LABELS = {"implement-ready", "needs-human", "manual"}
+DEPENDS_HEADING_RE = re.compile(r"^#{1,6}[ \t]*depends on[ \t]*:?[ \t]*$", re.I)
+DEPENDS_LINE_RE = re.compile(
+    r"^[ \t]*(?:\*\*)?depends on(?::\*\*|\*\*:|:)[ \t]*(.*)$", re.IGNORECASE
+)
+DEPENDS_VALUE_RE = re.compile(r"^(?:none|#\d{1,10}(?:[ \t]*,[ \t]*#\d{1,10})*)$", re.I)
+HEADING_RE = re.compile(r"^#{1,6}[ \t]")
 CLOSING_RE = re.compile(
     r"\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(\s*:?\s+)#(\d+)", re.IGNORECASE
 )
@@ -608,12 +617,118 @@ def add_dropped_to_body(repo, pr, body, commit, dropped):
         )
 
 
+# queue
+
+
+def parse_depends(body):
+    """The issues an issue depends on: a list of numbers, [] for "None", or None.
+
+    The line is either the only content of a "## Depends on" section or a line
+    "Depends on: ...". It must be "None" or issue numbers like "#5, #16". None is
+    returned when there is no such line, more than one, or it says anything else.
+    """
+    lines = strip_html_comments((body or "").replace("\r\n", "\n")).split("\n")
+    values = []
+    for index, line in enumerate(lines):
+        inline = DEPENDS_LINE_RE.match(line)
+        if inline:
+            values.append(inline.group(1).strip())
+        elif DEPENDS_HEADING_RE.match(line):
+            content = []
+            for following in lines[index + 1 :]:
+                if HEADING_RE.match(following):
+                    break
+                if following.strip():
+                    content.append(following.strip())
+            values.append(content[0] if len(content) == 1 else "")
+    if len(values) != 1:
+        return None
+    value = values[0].removesuffix(".").strip()
+    if not DEPENDS_VALUE_RE.match(value):
+        return None
+    return sorted({int(number) for number in re.findall(r"\d+", value)})
+
+
+def queue_order(issue):
+    """Milestone order (by milestone number, none last), then issue number."""
+    milestone = issue.get("milestone") or {}
+    return (milestone.get("number", float("inf")), issue["number"])
+
+
+def cmd_queue():
+    """Add implement-ready to the next ready issue, if nothing else is in progress."""
+    repo = env("REPO")
+    items = gh_list(f"repos/{repo}/issues?state=open&per_page=100")
+    issues = sorted((i for i in items if "pull_request" not in i), key=queue_order)
+    open_numbers = {item["number"] for item in items}
+
+    def labels(issue):
+        return {label["name"] for label in issue.get("labels") or []}
+
+    started = [i["number"] for i in issues if "implement-ready" in labels(i)]
+    if started:
+        notice(f"Issue #{started[0]} has implement-ready. Nothing new starts.")
+        return
+    for pull in gh_list(f"repos/{repo}/pulls?state=open&per_page=100"):
+        head = pull.get("head") or {}
+        same_repo = (head.get("repo") or {}).get("full_name") == repo
+        if same_repo and head.get("ref", "").startswith(BRANCH_PREFIX):
+            number = pull["number"]
+            notice(f"Claude's pull request #{number} is open. Nothing new starts.")
+            return
+
+    states = {}
+
+    def state(number):
+        """open, closed, or None when the issue does not exist."""
+        if number in open_numbers:
+            return "open"
+        if number not in states:
+            result = run(["gh", "api", f"repos/{repo}/issues/{number}"], check=False)
+            found = result.returncode == 0
+            states[number] = json.loads(result.stdout).get("state") if found else None
+        return states[number]
+
+    ready = []
+    for issue in issues:
+        number = issue["number"]
+        skip = sorted(labels(issue) & QUEUE_SKIP_LABELS)
+        if skip:
+            print(f"#{number}: skipped, labeled {', '.join(skip)}.")
+            continue
+        depends = parse_depends(issue.get("body"))
+        if depends is None:
+            print(f"::warning::#{number}: skipped, its Depends on line cannot be read.")
+            continue
+        missing = [d for d in depends if state(d) is None]
+        if missing:
+            names = ", ".join(f"#{d}" for d in missing)
+            print(f"::warning::#{number}: skipped, it depends on {names}, not found.")
+            continue
+        waiting = [d for d in depends if state(d) != "closed"]
+        if waiting:
+            print(f"#{number}: waits for {', '.join(f'#{d}' for d in waiting)}.")
+            continue
+        print(f"#{number}: ready.")
+        ready.append(number)
+    if not ready:
+        notice("No issue is ready. Nothing new starts.")
+        return
+    run(
+        ["gh", "api", "--method", "POST", f"repos/{repo}/issues/{ready[0]}/labels"]
+        + ["-f", "labels[]=implement-ready"]
+    )
+    notice(f"Started issue #{ready[0]}: added implement-ready.")
+    set_output("started", ready[0])
+
+
 COMMANDS = {
     "detect": cmd_detect,
     "plan-fix": cmd_plan_fix,
     "finish": cmd_finish,
     "publish-pr": cmd_publish_pr,
     "push-fix": cmd_push_fix,
+    "queue": cmd_queue,
 }
 
 

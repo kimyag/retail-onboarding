@@ -1,0 +1,44 @@
+# Starts the next issue when nothing else is in progress: adds implement-ready to the first open issue
+# whose "Depends on" issues are all closed. See docs/automation.md.
+name: Queue
+
+on:
+  # A pull request merged into main is a push to main. A pull_request event would run on the
+  # pull request's merge ref, which the agents environment refuses.
+  push:
+    branches: [main]
+  issues:
+    types: [closed]
+  # To restart the queue by hand, for example after setting AUTO_QUEUE back to true.
+  workflow_dispatch:
+
+permissions: {}
+
+# A merge that closes an issue sends both events. Runs go one at a time, so the second one sees the
+# label the first one added.
+concurrency:
+  group: queue
+  cancel-in-progress: false
+
+jobs:
+  start-next:
+    if: vars.AUTO_QUEUE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # AGENT_PAT lives in the agents environment, which only releases it to jobs on main.
+    environment: agents
+    permissions:
+      contents: read
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # A label added with the workflow's own token would not start claude-implement.yml. One added
+      # with AGENT_PAT, from the owner's account, does. This job runs only the loop script from main.
+      - name: Start the next issue
+        env:
+          GH_TOKEN: ${{ secrets.AGENT_PAT }}
+          REPO: ${{ github.repository }}
+        run: python3 .github/scripts/agentloop.py queue

@@ -428,3 +428,221 @@ def test_sanitize_removes_mentions_and_closing_keywords():
     assert "@codex" not in text
     assert "#3" not in text and "#4" not in text
     assert agentloop.sanitize("x" * 50, 10).endswith("(cut)")
+
+
+# queue
+
+ISSUES = f"GET repos/{REPO}/issues?state=open&per_page=100"
+PULLS = f"GET repos/{REPO}/pulls?state=open&per_page=100"
+
+
+def issue(number, depends="None", milestone=None, labels=(), body=None):
+    if body is None:
+        body = f"## Goal\n\nSomething.\n\n## Depends on\n\n{depends}\n"
+    return {
+        "number": number,
+        "labels": [{"name": name} for name in labels],
+        "milestone": {"number": milestone} if milestone else None,
+        "body": body,
+    }
+
+
+def pull(number, ref, repo=REPO):
+    return {"number": number, "head": {"ref": ref, "repo": {"full_name": repo}}}
+
+
+def queue(fakes, issues, pulls=(), closed=()):
+    data = {ISSUES: list(issues), PULLS: list(pulls)}
+    for number in closed:
+        data[f"GET repos/{REPO}/issues/{number}"] = {"state": "closed"}
+    return fakes.run("queue", {}, data)
+
+
+def labeled(calls):
+    """The issues the queue added implement-ready to."""
+    return [
+        (call["path"], call["args"][-1])
+        for call in writes(calls)
+        if call["path"].endswith("/labels")
+    ]
+
+
+def started(number):
+    return [(f"repos/{REPO}/issues/{number}/labels", "labels[]=implement-ready")]
+
+
+def test_queue_starts_the_first_ready_issue_by_milestone_then_number(fakes):
+    issues = [
+        issue(6, "None", milestone=2),
+        issue(21, "#1", milestone=1),
+        issue(40, "None"),
+        issue(13, "#2, #3", milestone=1),
+    ]
+
+    code, outputs, calls, text = queue(fakes, issues, closed=[1, 2, 3])
+
+    assert code == 0, text
+    assert labeled(calls) == started(13)
+    assert outputs["started"] == "13"
+    assert "::notice::Started issue #13: added implement-ready." in text
+
+
+def test_queue_puts_issues_without_a_milestone_last(fakes):
+    issues = [issue(2, milestone=None), issue(50, milestone=6)]
+
+    code, _, calls, text = queue(fakes, issues)
+
+    assert code == 0, text
+    assert labeled(calls) == started(50)
+
+
+def test_queue_waits_until_every_dependency_is_closed(fakes):
+    issues = [
+        issue(13, "#2, #28", milestone=1),
+        issue(21, "#13", milestone=1),
+        issue(28, "#2", milestone=1, labels=["needs-human"]),
+        issue(6, "#2", milestone=2),
+    ]
+
+    code, _, calls, text = queue(fakes, issues, closed=[2])
+
+    assert code == 0, text
+    assert "#13: waits for #28." in text
+    assert "#21: waits for #13." in text
+    assert labeled(calls) == started(6)
+
+
+@pytest.mark.parametrize("label", ["needs-human", "manual"])
+def test_queue_never_starts_an_issue_labeled_needs_human_or_manual(fakes, label):
+    issues = [issue(5, milestone=1, labels=[label]), issue(6, milestone=1)]
+
+    code, _, calls, text = queue(fakes, issues)
+
+    assert code == 0, text
+    assert f"#5: skipped, labeled {label}." in text
+    assert labeled(calls) == started(6)
+
+
+def test_queue_starts_nothing_while_an_issue_has_implement_ready(fakes):
+    issues = [issue(5, milestone=1), issue(9, milestone=4, labels=["implement-ready"])]
+
+    code, _, calls, text = queue(fakes, issues)
+
+    assert code == 0, text
+    assert "::notice::Issue #9 has implement-ready. Nothing new starts." in text
+    assert writes(calls) == []
+
+
+def test_queue_starts_nothing_while_a_claude_pull_request_is_open(fakes):
+    pulls = [pull(30, "docs-update"), pull(31, "claude/issue-28-sample-window")]
+
+    code, _, calls, text = queue(fakes, [issue(5, milestone=1)], pulls=pulls)
+
+    assert code == 0, text
+    assert "::notice::Claude's pull request #31 is open. Nothing new starts." in text
+    assert writes(calls) == []
+
+
+def test_queue_ignores_the_owners_branches_and_forks(fakes):
+    pulls = [
+        pull(30, "docs-update"),
+        pull(32, "claude/issue-5-from-a-fork", repo="someone/fork"),
+        {"number": 33, "head": {"ref": "claude/issue-6-deleted-fork", "repo": None}},
+    ]
+
+    code, _, calls, text = queue(fakes, [issue(5, milestone=1)], pulls=pulls)
+
+    assert code == 0, text
+    assert labeled(calls) == started(5)
+
+
+UNREADABLE = {
+    11: "## Goal\n\nNo Depends on section.\n",
+    12: "## Depends on\n\nIssue 2.\n",
+    13: "## Depends on\n\n#2 (Data sampling script).\n",
+    14: "## Depends on\n\n#1\n\nWait for the PR for #13 to merge.\n",
+    15: "## Depends on\n\n",
+    16: '## Depends on\n\n<!-- Issue numbers, for example "#4, #16", or "None". -->\n',
+    17: "Depends on: #1\n\n## Depends on\n\n#1\n",
+    18: "## Depends on\n\n#2 and #3\n",
+}
+
+
+def test_queue_skips_issues_whose_depends_on_cannot_be_read(fakes):
+    issues = [issue(n, milestone=1, body=body) for n, body in UNREADABLE.items()]
+    issues.append(issue(19, milestone=1))
+
+    code, _, calls, text = queue(fakes, issues)
+
+    assert code == 0, text
+    for number in UNREADABLE:
+        warning = f"::warning::#{number}: skipped, its Depends on line cannot be read."
+        assert warning in text
+    assert labeled(calls) == started(19)
+
+
+def test_queue_skips_an_issue_that_depends_on_a_missing_issue(fakes):
+    issues = [issue(5, "#2, #99", milestone=1), issue(6, milestone=2)]
+
+    code, _, calls, text = queue(fakes, issues, closed=[2])
+
+    assert code == 0, text
+    assert "::warning::#5: skipped, it depends on #99, not found." in text
+    assert labeled(calls) == started(6)
+
+
+def test_queue_treats_an_open_pull_request_as_an_open_dependency(fakes):
+    issues = [
+        {**issue(29, milestone=1), "pull_request": {"url": "x"}},
+        issue(6, "#29", milestone=2),
+        issue(7, "None", milestone=3),
+    ]
+
+    code, _, calls, text = queue(fakes, issues)
+
+    assert code == 0, text
+    assert "#6: waits for #29." in text
+    assert labeled(calls) == started(7)
+
+
+def test_queue_reads_issues_after_the_first_page(fakes):
+    issues = [issue(n, milestone=1, labels=["manual"]) for n in range(100, 250)]
+    issues.append(issue(300, milestone=1))
+
+    code, _, calls, text = queue(fakes, issues)
+
+    assert code == 0, text
+    assert labeled(calls) == started(300)
+
+
+def test_queue_starts_nothing_when_no_issue_is_ready(fakes):
+    code, outputs, calls, text = queue(fakes, [issue(5, "#4", milestone=1)])
+
+    assert code == 0, text
+    assert "::notice::No issue is ready. Nothing new starts." in text
+    assert writes(calls) == []
+    assert "started" not in outputs
+
+
+@pytest.mark.parametrize(
+    "body, depends",
+    [
+        ("## Depends on\n\n#5, #16\n", [5, 16]),
+        ("## Depends on\n\n#16,#5,#5\n", [5, 16]),
+        ("## Depends on\n\nNone\n", []),
+        ("## Depends on\n\nnone.\n", []),
+        ("## Depends on\r\n\r\n#3, #9\r\n", [3, 9]),
+        ("## Depends on\n\n<!-- a note -->\n#7\n", [7]),
+        ("## Depends on\n\n#2.\n\n## Notes\n\nMore text.\n", [2]),
+        ("Depends on: #5, #16\n", [5, 16]),
+        ("**Depends on:** #4\n", [4]),
+        ("Depends on: None\n", []),
+    ],
+)
+def test_parse_depends_reads_numbers_or_none(body, depends):
+    assert agentloop.parse_depends(body) == depends
+
+
+@pytest.mark.parametrize("body", list(UNREADABLE.values()) + ["", None])
+def test_parse_depends_refuses_anything_else(body):
+    assert agentloop.parse_depends(body) is None
