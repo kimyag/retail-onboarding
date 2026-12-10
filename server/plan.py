@@ -22,6 +22,7 @@ STANDARD_TABLES: dict[str, dict[str, str]] = {
         "subcategory": "string",
         "sales_unit": "string",
         "perishable": "boolean",
+        "is_added": "boolean",
     },
     "store": {
         "store_id": "string",
@@ -31,6 +32,7 @@ STANDARD_TABLES: dict[str, dict[str, str]] = {
         "cluster": "string",
         "first_sale_date": "date",
         "last_sale_date": "date",
+        "is_added": "boolean",
     },
     "calendar": {
         "date": "date",
@@ -49,7 +51,9 @@ KEYS = {
     "calendar": ["date"],
 }
 # Flag columns that are false when the plan does not map them.
-FALSE_BY_DEFAULT = {"is_filled_zero", "stockout_suspect"}
+FALSE_BY_DEFAULT = {"is_filled_zero", "stockout_suspect", "is_added"}
+# Columns that only apply_plan derives: a plan cannot map them.
+DERIVED_ONLY = {"is_added"}
 TYPES = {"string", "integer", "double", "boolean", "date"}
 
 _TOP = {"version", "dataset", "raw_dir", "sources", "tables", "fixes", "options"}
@@ -192,6 +196,11 @@ def validate_plan(plan) -> dict:
                 raise PlanError(
                     f"{where}: not a column of {table}. "
                     f"Columns: {list(STANDARD_TABLES[table])}"
+                )
+            if column in DERIVED_ONLY:
+                raise PlanError(
+                    f"{where}: {column} is always derived by apply_plan; "
+                    "remove it from the plan"
                 )
             col = _mapping(where, col)
             _check_keys(where, col, _COLUMN)

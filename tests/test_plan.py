@@ -112,11 +112,11 @@ def test_mapping_only_plan(setup):
     ]
     assert cols == [
         "store_id", "city", "region", "store_type", "cluster",
-        "first_sale_date", "last_sale_date",
+        "first_sale_date", "last_sale_date", "is_added",
     ]  # fmt: skip
     assert rows(out / "product.parquet") == [
-        ("a", "Fruit", None, "kg", None),
-        ("b", "Bread", None, "kg", None),
+        ("a", "Fruit", None, "kg", None, False),
+        ("b", "Bread", None, "kg", None, False),
     ]
     assert (out / "cleaning_plan.yaml").read_bytes() == path.read_bytes()
     assert result["extras"] == ["oil.csv"]

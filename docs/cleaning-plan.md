@@ -45,10 +45,11 @@ Flag, don't erase: only `drop_duplicates` and `drop_rows` remove rows. Their rem
 After the fixes, `apply_plan` fills the columns that no plan maps, from the final `sales_daily`. A date "has sales" when some row of it has `units_sold` above 0. Each step has a line in the cleaning log (`type` `add_missing_keys`, `build_table` or `derive_column`, `fix_id` starting with `derive-`).
 
 - product: `sales_unit` is `kg` for an item with fractional `units_sold` or `units_returned`, and `each` otherwise. A `sales_unit` that the plan maps is kept.
+- product and store: `is_added` is true for a row that `apply_plan` adds (see below) and false for every row from the client's file. It is always derived: a plan that maps it is refused. In a table the plan does not map, every row is added, so every row is true.
 - store: `first_sale_date` and `last_sale_date` are the first and last date with sales for the store. They are always derived, and empty for a store with no sales.
 - calendar: one row for each date from the first to the last date in `sales_daily`. `day_of_week` is 1 (Monday) to 7 (Sunday). `all_stores_closed` is true when no store has sales that day. From the mapped holiday source, `holiday_name` and `event_name` hold the distinct values of the day joined with `; `, so a date has one row. `is_holiday` is the mapped value (true if any row is true), or when it is not mapped, true when the day has a `holiday_name`. Source dates outside the range are dropped. Without a holiday source, these three are empty, not false.
 
-Stores and items in `sales_daily` that are missing from a mapped store or product table are added with empty values and logged (`derive-store-missing-keys`, `derive-product-missing-keys`). A table the plan does not map is built the same way, from the keys in `sales_daily` (`derive-<table>-build`), so no table is written empty.
+Stores and items in `sales_daily` that are missing from a mapped store or product table are added with empty values and logged (`derive-store-missing-keys`, `derive-product-missing-keys`). A table the plan does not map is built the same way, from the keys in `sales_daily` (`derive-<table>-build`), so no table is written empty. `validate_clean` reports how many stores and items were added (`is_added` true), with up to 20 sample keys and the SQL that counts them. It is information and never fails the run.
 
 ## Output
 

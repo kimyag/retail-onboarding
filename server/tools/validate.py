@@ -203,11 +203,33 @@ def _raw_figures(plan: dict, raw_dir: Path) -> tuple[int, float]:
         ).fetchone()
 
 
+def _added(connection, out: Path) -> dict:
+    """Count the stores and items that apply_plan added. Information only."""
+    sql = " UNION ALL ".join(
+        f"SELECT '{name}' AS table_name, {key} AS key "
+        f"FROM {_parquet(out, table)} WHERE is_added"
+        for name, table, key in (
+            ("store", "store", "store_id"),
+            ("product", "product", "sku_id"),
+        )
+    )
+    sql = f"SELECT * FROM ({sql}) ORDER BY table_name DESC, key"
+    count = lambda name: connection.execute(  # noqa: E731
+        f"SELECT count(*) FROM ({sql}) WHERE table_name = '{name}'"
+    ).fetchone()[0]
+    stores, items = count("store"), count("product")
+    cursor = connection.execute(f"{sql} LIMIT {SAMPLE_LIMIT}")
+    names = [d[0] for d in cursor.description]
+    samples = [dict(zip(names, row)) for row in cursor.fetchall()]
+    return {"stores": stores, "items": items, "samples": samples, "sql": sql}
+
+
 def validate_clean(output_dir: str) -> dict:
     """Check the clean tables in output_dir; report pass or fail for each check.
 
-    Returns {"passed": bool, "checks": [...]}, or {"error": message} when the
-    folder lacks the files apply_plan writes.
+    Returns {"passed": bool, "checks": [...], "added": {...}}, or {"error": message}
+    when the folder lacks the files apply_plan writes. "added" is information only:
+    the counts of added stores and items, up to 20 sample keys and the SQL.
     """
     out = repo_path(output_dir).resolve()
     needed = [f"{t}.parquet" for t in STANDARD_TABLES]
@@ -235,6 +257,7 @@ def validate_clean(output_dir: str) -> dict:
     try:
         checks = [_unique_keys(connection, out)]
         checks += [_parent_check(connection, out, *p) for p in _PARENTS]
+        added = _added(connection, out)
         checks.append(
             _figures(
                 connection,
@@ -261,4 +284,8 @@ def validate_clean(output_dir: str) -> dict:
     finally:
         connection.close()
     checks.append(_log_check(plan, out / "cleaning_log.csv"))
-    return {"passed": all(c["passed"] for c in checks), "checks": checks}
+    return {
+        "passed": all(c["passed"] for c in checks),
+        "checks": checks,
+        "added": added,
+    }
