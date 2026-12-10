@@ -8,6 +8,29 @@ import duckdb
 _GLOB_ESCAPES = str.maketrans({"[": "[[]", "*": "[*]", "?": "[?]"})
 
 
+def quote(name: str) -> str:
+    """Return name as a quoted SQL identifier."""
+    return '"' + name.replace('"', '""') + '"'
+
+
+def literal(text: str) -> str:
+    """Return text as a quoted SQL string."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def read_call(path: str | Path, **options) -> str:
+    """Return the SQL that reads a .csv or .parquet file: a reader call with the
+    path escaped (no glob characters, quotes doubled) and the options such as
+    all_varchar=True. Every reader of a file builds its SQL with this."""
+    reader = "read_csv" if str(path).lower().endswith(".csv") else "read_parquet"
+    escaped = literal(str(path).translate(_GLOB_ESCAPES))
+    extra = "".join(
+        f", {k} = {str(v).lower() if isinstance(v, bool) else repr(v)}"
+        for k, v in options.items()
+    )
+    return f"{reader}({escaped}{extra})"
+
+
 def connect_raw(raw_dir: str | Path) -> duckdb.DuckDBPyConnection:
     """Open an in-memory connection with views named after the raw file stems.
 
@@ -31,13 +54,11 @@ def connect_raw(raw_dir: str | Path) -> duckdb.DuckDBPyConnection:
         seen[view_name] = path
 
     connection = duckdb.connect(config={"temp_directory": ""})
-    readers = {".csv": connection.read_csv, ".parquet": connection.read_parquet}
-
     try:
         for path in paths:
-            readers[path.suffix.lower()](
-                str(path).translate(_GLOB_ESCAPES)
-            ).create_view(path.stem, replace=False)
+            connection.sql(f"SELECT * FROM {read_call(path)}").create_view(
+                path.stem, replace=False
+            )
     except Exception:
         connection.close()
         raise

@@ -1,5 +1,6 @@
 import csv
 import datetime
+import random
 import re
 
 import duckdb
@@ -62,6 +63,160 @@ def test_drop_duplicates(tmp_path):
     assert len(sales) == 2
     assert log[0]["rows_affected"] == "1"
     assert result["rows_removed"] == 1
+
+
+def test_shuffled_duplicates_keep_first_row_in_file_order(tmp_path):
+    body = (
+        "2024-01-02,1,b,20,false\n"
+        "2024-01-01,1,a,10,false\n"
+        "2024-01-02,1,b,21,false\n"
+        "2024-01-01,1,a,11,false\n"
+    )
+    _, sales, log = run(tmp_path, body, [fix("drop_duplicates")])
+    assert [(row[2], row[3]) for row in sales] == [("a", 10), ("b", 20)]
+    assert log[0]["rows_affected"] == "2"
+
+
+# Run the large determinism tests with: uv run pytest -m stress
+@pytest.mark.stress
+def test_drop_duplicates_keeps_the_first_row_in_file_order(tmp_path):
+    # A large shuffled file: many rows share a key, and the units say which one
+    # came first. The kept row is the first in the file, on every run.
+    rng = random.Random(7)
+    body_rows = [
+        f"2024-01-{1 + k % 28:02d},{k % 9},a{k % 40},{n},false"
+        for n, k in enumerate(rng.randrange(2000) for _ in range(60000))
+    ]
+    first = {}
+    for row in body_rows:
+        date, store, sku, units, _ = row.split(",")
+        first.setdefault((date, store, sku), float(units))
+    for attempt in range(3):
+        folder = tmp_path / str(attempt)
+        folder.mkdir()
+        _, sales, log = run(
+            folder, "\n".join(body_rows) + "\n",
+            [fix("drop_duplicates")],
+        )  # fmt: skip
+        kept = {(str(r[0]), r[1], r[2]): r[3] for r in sales}
+        assert kept == {(d, s, k): u for (d, s, k), u in first.items()}
+        assert int(log[0]["rows_affected"]) == len(body_rows) - len(first)
+
+
+def test_log_records_the_units_removed_or_changed(tmp_path):
+    body = (
+        "2024-01-01,1,a,5,false\n2024-01-01,1,a,5,false\n"
+        "2024-01-02,2,b,-3,false\n2024-01-03,2,b,4,false\n"
+    )
+    _, _, log = run(
+        tmp_path, body,
+        [
+            fix("drop_duplicates"),
+            fix("split_returns"),
+            fix("scale_value", column="units_sold", factor=10,
+                where="store_id = '2'"),
+            fix("drop_rows", where="store_id = '2' AND units_sold = 0"),
+        ],
+    )  # fmt: skip
+    kept = {e["fix_id"]: (e["units_removed"], e["units_changed"]) for e in log[:4]}
+    assert kept == {
+        "f-drop_duplicates": ("5.0", "0.0"),
+        "f-split_returns": ("0.0", "0.0"),
+        "f-scale_value": ("0.0", "36.0"),
+        "f-drop_rows": ("-3.0", "0.0"),  # the row held 3 returned units,
+    }
+    assert all(e["units_removed"] == e["units_changed"] == "0.0" for e in log[4:])
+
+
+def test_small_unit_changes_add_up_in_the_log(tmp_path):
+    fixes = [
+        fix("scale_value", column="units_sold", factor=0.9999996) | {"id": f"s{i}"}
+        for i in range(3)
+    ]
+    _, _, log = run(tmp_path, "2024-01-01,1,a,1,false\n", fixes)
+    total = sum(float(e["units_changed"]) for e in log[:3])
+    assert total == pytest.approx(0.9999988 - 1, abs=1e-9)
+
+
+# Fixes that only move units between columns, mark rows, change keys or dates, or
+# add zero rows. Their extra keys, for the toy body below.
+UNIT_PRESERVING = {
+    "recode_key": {"column": "store_id", "mapping": {"1": "9"}},
+    "split_returns": {},
+    "set_flag": {"flag": "stockout_suspect"},
+    "fill_missing_days": {},
+    "fix_date_format": {},
+}
+# Fractional and negative units, and a NaN that makes the table's total NaN.
+NAN_BODY = (
+    "2024-01-01,1,a,0.1,false\n2024-01-03,1,a,0.2,false\n"
+    "2024-01-02,2,b,-0.3,false\n2024-01-04,2,c,nan,false\n"
+)
+
+
+@pytest.mark.parametrize("fix_type", UNIT_PRESERVING)
+def test_a_fix_that_cannot_change_units_logs_zero(tmp_path, fix_type):
+    # Not a difference of two table totals, which would be float noise here, or NaN.
+    _, _, log = run(tmp_path, NAN_BODY, [fix(fix_type, **UNIT_PRESERVING[fix_type])])
+
+    assert int(log[0]["rows_affected"]) > 0
+    assert (log[0]["units_removed"], log[0]["units_changed"]) == ("0.0", "0.0")
+
+
+def apply_error(tmp_path, body, fixes):
+    """Apply a sales-only plan that must fail; return its error."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "s.csv").write_text(HEADER + body)
+    path = tmp_path / "plan.yaml"
+    path.write_text(yaml.safe_dump({**SALES, "raw_dir": str(raw), "fixes": fixes}))
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    result = apply_plan_in(str(path), str(runs / "o"), runs)
+    assert not (runs / "o").exists()
+    return result["error"]
+
+
+@pytest.mark.parametrize(
+    "fix_type, extra",
+    [
+        ("drop_rows", {"where": "sku_id = 'c'"}),
+        ("drop_duplicates", {}),
+        ("scale_value", {"column": "units_sold", "factor": 2, "where": "sku_id = 'c'"}),
+    ],
+)  # fmt: skip
+def test_a_fix_that_removes_or_scales_nan_units_stops_the_run(
+    tmp_path, fix_type, extra
+):
+    # The units it would remove or change are not a number, so they cannot be logged
+    # and the output would never reconcile: nothing is written.
+    body = NAN_BODY + "2024-01-04,2,c,inf,false\n"
+
+    error = apply_error(tmp_path, body, [fix(fix_type, **extra)])
+
+    assert f"fixes f-{fix_type}" in error
+    assert "NaN or infinite" in error
+
+
+def test_a_fix_beside_nan_units_logs_its_own_units_exactly(tmp_path):
+    _, _, log = run(tmp_path, NAN_BODY, [fix("drop_rows", where="sku_id = 'a'")])
+
+    # 0.1 + 0.2 summed exactly, not the float 0.30000000000000004.
+    assert (log[0]["units_removed"], log[0]["units_changed"]) == ("0.3", "0.0")
+
+
+def test_set_flag_cannot_set_is_filled_zero(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "s.csv").write_text(HEADER + "2024-01-01,1,a,5,false\n")
+    plan = {**SALES, "raw_dir": str(raw),
+            "fixes": [fix("set_flag", flag="is_filled_zero")]}  # fmt: skip
+    path = tmp_path / "plan.yaml"
+    path.write_text(yaml.safe_dump(plan))
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    result = apply_plan_in(str(path), str(runs / "o"), runs)
+    assert "is_filled_zero" in result["error"] or "flag" in result["error"]
 
 
 def test_recode_key(tmp_path):
@@ -164,9 +319,10 @@ def test_drop_rows_and_log_columns(tmp_path):
         [fix("drop_rows", where="sku_id = 'test'")],
     )  # fmt: skip
     assert len(sales) == 1
-    assert list(log[0]) == ["fix_id", "type", "rows_affected", "reason", "source_check"]
     assert log[0] == {
         "fix_id": "f-drop_rows", "type": "drop_rows", "rows_affected": "2",
+        "table": "sales_daily",
+        "units_removed": "18.0", "units_changed": "0.0",
         "reason": "because", "source_check": "chk",
     }  # fmt: skip
     assert result["rows"]["sales_daily"] == 1

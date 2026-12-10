@@ -1,11 +1,12 @@
 import copy
 import hashlib
+import os
 
 import duckdb
 import pytest
 import yaml
 
-from server.db import _GLOB_ESCAPES
+from server.db import read_call
 from server.plan import PlanError, load_plan
 from server.tools.actions import apply_plan, apply_plan_in
 
@@ -44,8 +45,9 @@ PLAN = {
 
 def digest(folder):
     return {
-        p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in sorted(folder.iterdir())
+        str(p.relative_to(folder)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(folder.rglob("*"))
+        if p.is_file()
     }
 
 
@@ -218,15 +220,96 @@ def test_symlinked_destination_is_refused(setup):
     assert digest(raw) == before
 
 
-def test_symlinked_extras_is_refused(setup):
+def test_symlinked_extras_folder_is_refused(setup):
     raw, path, runs, _ = setup
     before = digest(raw)
     out = runs / "toy" / "r1"
-    (out / "extras").mkdir(parents=True)
-    (out / "extras" / "oil.csv").symlink_to(raw / "oil.csv")
+    out.mkdir(parents=True)
+    (out / "extras").symlink_to(raw)
     result = apply_plan_in(str(path), str(out), runs)
     assert "symlink" in result["error"]
     assert digest(raw) == before
+
+
+def test_rerun_clears_old_extras(setup):
+    raw, path, runs, _ = setup
+    out = runs / "toy" / "r1"
+    (out / "extras").mkdir(parents=True)
+    (out / "extras" / "old.csv").write_text("x\n")
+    (out / "extras" / "oil.csv").symlink_to(raw / "oil.csv")
+    before = digest(raw)
+    result = apply_plan_in(str(path), str(out), runs)
+    assert "error" not in result, result
+    assert sorted(p.name for p in (out / "extras").iterdir()) == ["oil.csv"]
+    assert not (out / "extras" / "oil.csv").is_symlink()
+    assert digest(raw) == before
+
+
+def test_failed_run_leaves_no_partial_output(setup):
+    raw, path, runs, _ = setup
+    plan = yaml.safe_load(path.read_text())
+    plan["tables"]["sales_daily"]["columns"]["units_sold"]["from"] = "nothing"
+    path.write_text(yaml.safe_dump(plan))
+    out = runs / "toy" / "r1"
+    assert "error" in apply_plan_in(str(path), str(out), runs)
+    assert not out.exists()
+    assert list((runs / "toy").iterdir()) == []
+
+
+def test_failed_rerun_keeps_the_old_output(setup):
+    raw, path, runs, _ = setup
+    out = runs / "toy" / "r1"
+    assert "error" not in apply_plan_in(str(path), str(out), runs)
+    before = digest(out)
+    plan = yaml.safe_load(path.read_text())
+    plan["fixes"] = [
+        {"id": "f", "type": "drop_rows", "where": "nope = 1", "reason": "r",
+         "check": "c"}
+    ]  # fmt: skip
+    path.write_text(yaml.safe_dump(plan))
+    assert "error" in apply_plan_in(str(path), str(out), runs)
+    assert digest(out) == before
+    assert [p.name for p in (runs / "toy").iterdir()] == ["r1"]
+
+
+def test_failed_promotion_restores_the_old_output(setup, monkeypatch):
+    raw, path, runs, _ = setup
+    out = runs / "toy" / "r1"
+    assert "error" not in apply_plan_in(str(path), str(out), runs)
+    before = digest(out)
+    real = os.replace
+
+    def fail_on_store(src, dst):
+        # Fail when the new store.parquet is moved in, after earlier files moved.
+        if str(dst).endswith("store.parquet") and "-old-" not in str(src):
+            raise PermissionError("disk trouble")
+        real(src, dst)
+
+    monkeypatch.setattr("server.tools.actions.os.replace", fail_on_store)
+    assert "disk trouble" in apply_plan_in(str(path), str(out), runs)["error"]
+    assert digest(out) == before
+    assert [p.name for p in (runs / "toy").iterdir()] == ["r1"]
+
+
+def test_file_errors_give_an_error(setup, monkeypatch):
+    _, path, runs, _ = setup
+
+    def broken(*args, **kwargs):
+        raise PermissionError("no write access")
+
+    monkeypatch.setattr("server.tools.actions.shutil.copy2", broken)
+    result = apply_plan_in(str(path), str(runs / "toy" / "r1"), runs)
+    assert "no write access" in result["error"]
+    assert not (runs / "toy" / "r1").exists()
+
+
+def test_relative_output_dir_starts_at_the_repo_root(setup, monkeypatch, tmp_path):
+    _, path, runs, _ = setup
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("server.tools.actions.REPO_ROOT", runs.parent)
+    result = apply_plan_in(str(path), "runs/rel", runs)
+    assert "error" not in result, result
+    assert (runs / "rel" / "sales_daily.parquet").is_file()
 
 
 def test_output_folder_with_glob_characters(setup):
@@ -237,15 +320,14 @@ def test_output_folder_with_glob_characters(setup):
     first = apply_plan_in(str(path), str(out), runs)
     assert "error" not in first, first
     # Put a decoy with a different row count where the glob would also match.
-    source = str(out / "sales_daily.parquet").translate(_GLOB_ESCAPES)
+    source = read_call(out / "sales_daily.parquet")
     duckdb.sql(
-        f"COPY (SELECT * FROM '{source}' "
-        f"UNION ALL SELECT * FROM '{source}') "
+        f"COPY (SELECT * FROM {source} "
+        f"UNION ALL SELECT * FROM {source}) "
         f"TO '{decoy / 'sales_daily.parquet'}' (FORMAT parquet)"
     )
     result = apply_plan_in(str(path), str(out), runs)
     assert "error" not in result, result
     assert result["rows"]["sales_daily"] == 2
-    literal = str(out / "sales_daily.parquet").translate(_GLOB_ESCAPES)
-    assert len(rows(literal)) == 2
+    assert len(duckdb.sql(f"SELECT * FROM {source}").fetchall()) == 2
     assert len(rows(decoy / "sales_daily.parquet")) == 4

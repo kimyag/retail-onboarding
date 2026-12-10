@@ -7,19 +7,18 @@ folder, and only reports: it never changes a file. Each check returns
 
 import csv
 import math
-import tempfile
 from pathlib import Path
 
 import duckdb
 
-from server.db import _GLOB_ESCAPES
-from server.derive import derive_tables
-from server.fixes import REMOVING, apply_fixes
+from server.db import literal, read_call
+from server.fixes import LOG_COLUMNS, REMOVING, UNITS
 from server.plan import KEYS, STANDARD_TABLES, PlanError, load_plan
-from server.tools.actions import _literal, _mapped_query, _resolve_raw_dir
+from server.tools.actions import mapped_query, repo_path, resolve_raw_dir
 
 SAMPLE_LIMIT = 20
-UNITS = "coalesce(units_sold, 0) - coalesce(units_returned, 0)"
+# Float totals of the same rows can differ in their last digits.
+REL_TOL, ABS_TOL = 1e-9, 1e-6
 # A "date_in_calendar" style check: (name, column, parent table, parent column).
 _PARENTS = [
     ("sku_in_product", "sku_id", "product", "sku_id"),
@@ -29,8 +28,7 @@ _PARENTS = [
 
 
 def _parquet(out: Path, table: str) -> str:
-    path = str(out / f"{table}.parquet").translate(_GLOB_ESCAPES)
-    return f"read_parquet({_literal(path)})"
+    return read_call(out / f"{table}.parquet")
 
 
 def _result(connection, name: str, count_sql: str, sample_sql: str) -> dict:
@@ -72,13 +70,26 @@ def _parent_check(connection, out: Path, name, column, parent, parent_column) ->
     return _result(connection, name, f"SELECT count(*) FROM ({sql})", sql)
 
 
-def _figures(
+def _number(value: float) -> str:
+    """A number as SQL text. NaN and infinity are not literals in DuckDB."""
+    if math.isfinite(value):
+        return repr(value)
+    return f"CAST('{value}' AS DOUBLE)"
+
+
+def _figures(connection, name: str, sql: str, exact: bool = False, **extra) -> dict:
+    """Run a query that returns one row, (expected, actual), and compare them."""
+    expected, actual = connection.execute(sql).fetchone()
+    return _compare(name, expected, actual, sql, exact, **extra)
+
+
+def _compare(
     name: str, expected: float, actual: float, sql: str, exact: bool = False, **extra
 ) -> dict:
     if exact:
         ok = expected == actual
     else:
-        ok = math.isclose(expected, actual, rel_tol=1e-9, abs_tol=1e-6)
+        ok = math.isclose(expected, actual, rel_tol=REL_TOL, abs_tol=ABS_TOL)
     sample = {"expected": expected, "actual": actual, **extra}
     return {
         "name": name,
@@ -89,102 +100,107 @@ def _figures(
     }
 
 
+# The columns the figures need, and how each one is read.
+_LOG_NUMBERS = {"rows_affected": int, "units_removed": float, "units_changed": float}
+
+
 def _read_log(path: Path) -> list[dict]:
-    with open(path, newline="", encoding="utf-8") as file:
-        return list(csv.DictReader(file))
-
-
-LOG_FIELDS = ["fix_id", "type", "rows_affected", "reason", "source_check"]
-_NORMAL = (
-    "SELECT coalesce(fix_id, '') AS fix_id, coalesce(type, '') AS type, "
-    "TRY_CAST(rows_affected AS BIGINT) AS rows_affected, "
-    "coalesce(reason, '') AS reason, coalesce(source_check, '') AS source_check"
-)
-
-
-def _log_columns(path: Path) -> list[str]:
-    with open(path, newline="", encoding="utf-8") as file:
-        return next(csv.reader(file), [])
-
-
-def _log_text(value) -> str:
-    """A replayed log value as the log writes it: 0 stays "0", only None is empty."""
-    return "" if value is None else str(value)
-
-
-def _log_sql(replayed: list[dict], path: Path) -> str:
-    """The query that lists replayed entries the log lacks, and logged entries
-    the replay did not make, comparing all five log fields."""
-    names = ", ".join(LOG_FIELDS)
-    rows = ", ".join(
-        "(" + ", ".join(_literal(_log_text(e.get(f))) for f in LOG_FIELDS) + ")"
-        for e in replayed
-    )
-    nulls = ", ".join(["NULL"] * len(LOG_FIELDS))
-    values = f"VALUES {rows}" if rows else f"SELECT {nulls} WHERE false"
-    return (
-        f"WITH replayed AS ({_NORMAL} FROM ({values}) AS r({names})), "
-        f"recorded AS ({_NORMAL} FROM read_csv("
-        f"{_literal(str(path).translate(_GLOB_ESCAPES))}, "
-        f"all_varchar = true)) "
-        f"SELECT 'missing from log' AS problem, * FROM "
-        f"(SELECT * FROM replayed EXCEPT SELECT * FROM recorded) "
-        f"UNION ALL SELECT 'not in plan' AS problem, * FROM "
-        f"(SELECT * FROM recorded EXCEPT SELECT * FROM replayed)"
-    )
-
-
-def _log_check(replayed: list[dict], path: Path) -> dict:
-    """Pass when the recorded log holds exactly the entries the replay made,
-    with the same reason and source check."""
-    sql = _log_sql(replayed, path)
-    absent = [f for f in LOG_FIELDS if f not in _log_columns(path)]
-    if absent:
-        return {
-            "name": "log_matches_plan",
-            "passed": False,
-            "count": len(absent),
-            "samples": [
-                {"problem": "column missing from log", "column": c} for c in absent
-            ][:SAMPLE_LIMIT],
-            "sql": sql,
-        }
-    connection = duckdb.connect(config={"temp_directory": ""})
+    """Read the log with its numbers converted. Raise PlanError when it is
+    malformed: a missing type or number column, or a blank or non-numeric count."""
     try:
+        with open(path, newline="", encoding="utf-8") as file:
+            reader = csv.DictReader(file)
+            header = reader.fieldnames or []
+            rows = list(reader)
+    except (OSError, UnicodeDecodeError, csv.Error) as error:
+        raise PlanError(f"cleaning_log.csv cannot be read: {error}") from error
+    for column in LOG_COLUMNS:
+        if column not in header:
+            raise PlanError(f"cleaning_log.csv has no {column} column")
+    for number, row in enumerate(rows, start=2):
+        for column, convert in _LOG_NUMBERS.items():
+            try:
+                row[column] = convert(row[column])
+                if not math.isfinite(row[column]):
+                    raise ValueError(row[column])
+            except (TypeError, ValueError):
+                raise PlanError(
+                    f"cleaning_log.csv line {number}: {column} must be a number, "
+                    f"not {row[column]!r}"
+                ) from None
+    return rows
+
+
+def _expected_steps(plan: dict) -> list[tuple[str, str, str]]:
+    """The ordered fix and derive steps that apply_plan writes to the log."""
+    steps = [(f["id"], f["type"], "sales_daily") for f in plan["fixes"]]
+    if plan["options"]["fill_missing_days_with_zero"] and not any(
+        f["type"] == "fill_missing_days" for f in plan["fixes"]
+    ):
+        steps.append(
+            ("option-fill_missing_days_with_zero", "fill_missing_days", "sales_daily")
+        )
+    for table in ("product", "store"):
+        mapped = table in plan["tables"]
+        suffix = "missing-keys" if mapped else "build"
+        steps.append(
+            (
+                f"derive-{table}-{suffix}",
+                "add_missing_keys" if mapped else "build_table",
+                table,
+            )
+        )
+        if table == "product" and "sales_unit" not in plan["tables"].get(table, {}).get(
+            "columns", {}
+        ):
+            steps.append(("derive-product-sales_unit", "derive_column", table))
+        if table == "store":
+            steps.append(("derive-store-sale_dates", "derive_column", table))
+    steps.extend(
+        (f"derive-calendar-{suffix}", kind, "calendar")
+        for suffix, kind in (
+            ("build", "build_table"),
+            ("holidays", "derive_column"),
+            ("all_stores_closed", "derive_column"),
+        )
+    )
+    return steps
+
+
+def _log_check(plan: dict, path: Path) -> dict:
+    """Compare the ordered log identities and tables with the plan and derive steps."""
+    rows = ", ".join(
+        f"({i}, {literal(fix_id)}, {literal(kind)}, {literal(table)})"
+        for i, (fix_id, kind, table) in enumerate(_expected_steps(plan), 1)
+    )
+    sql = (
+        f"WITH expected(pos, fix_id, type, table_name) AS (VALUES {rows}), "
+        f"recorded AS (SELECT row_number() OVER () AS pos, fix_id, type, "
+        f'"table" AS table_name FROM {read_call(path, all_varchar=True)}), '
+        "differences AS (SELECT coalesce(e.pos, r.pos) AS position, "
+        "CASE WHEN r.pos IS NULL THEN 'missing from log' "
+        "WHEN e.pos IS NULL THEN 'not in plan' ELSE 'step differs' END AS problem, "
+        "e.fix_id AS expected_fix_id, r.fix_id, e.type AS expected_type, "
+        "r.type, e.table_name AS expected_table, r.table_name "
+        "FROM expected e FULL OUTER JOIN recorded r ON e.pos = r.pos "
+        "WHERE e.pos IS NULL OR r.pos IS NULL OR e.fix_id IS DISTINCT FROM r.fix_id "
+        "OR e.type IS DISTINCT FROM r.type "
+        "OR e.table_name IS DISTINCT FROM r.table_name) "
+        "SELECT * FROM differences ORDER BY position"
+    )
+    with duckdb.connect(config={"temp_directory": ""}) as connection:
         return _result(
             connection, "log_matches_plan", f"SELECT count(*) FROM ({sql})", sql
         )
-    finally:
-        connection.close()
 
 
-def _raw_figures(plan: dict, raw_dir: Path) -> tuple[int, float, list[dict]]:
-    """Return the raw row count, the raw units after the plan's fixes, and the
-    log entries the replayed fixes produce.
-
-    The fixes are replayed on the mapped raw sales, so the unit total follows
-    the plan, not the output files.
-    """
-    connection = duckdb.connect(config={"temp_directory": ""})
-    try:
-        with tempfile.TemporaryDirectory() as folder:
-            mapped = Path(folder) / "sales_daily.parquet"
-            targets = {t: Path(folder) / f"{t}.parquet" for t in STANDARD_TABLES}
-            for table, target in targets.items():
-                query = _mapped_query(connection, plan, raw_dir, table)
-                connection.execute(f"COPY ({query}) TO {_literal(str(target))}")
-            raw_rows = connection.execute(
-                f"SELECT count(*) FROM read_parquet({_literal(str(mapped))})"
-            ).fetchone()[0]
-            replayed = apply_fixes(connection, mapped, plan)
-            replayed += derive_tables(connection, plan, targets)
-            units = connection.execute(
-                f"SELECT coalesce(sum({UNITS}), 0) "
-                f"FROM read_parquet({_literal(str(mapped))})"
-            ).fetchone()[0]
-    finally:
-        connection.close()
-    return raw_rows, units, replayed
+def _raw_figures(plan: dict, raw_dir: Path) -> tuple[int, float]:
+    """Count and sum the mapped raw sales, before any fix."""
+    with duckdb.connect(config={"temp_directory": ""}) as connection:
+        query = mapped_query(connection, plan, raw_dir, "sales_daily")
+        return connection.execute(
+            f"SELECT count(*), coalesce(sum({UNITS}), 0) FROM ({query})"
+        ).fetchone()
 
 
 def validate_clean(output_dir: str) -> dict:
@@ -193,7 +209,7 @@ def validate_clean(output_dir: str) -> dict:
     Returns {"passed": bool, "checks": [...]}, or {"error": message} when the
     folder lacks the files apply_plan writes.
     """
-    out = Path(output_dir).resolve()
+    out = repo_path(output_dir).resolve()
     needed = [f"{t}.parquet" for t in STANDARD_TABLES]
     needed += ["cleaning_plan.yaml", "cleaning_log.csv"]
     missing = [n for n in needed if not (out / n).is_file()]
@@ -201,47 +217,48 @@ def validate_clean(output_dir: str) -> dict:
         return {"error": f"{out} is missing {missing}. Run apply_plan first."}
     try:
         plan = load_plan(out / "cleaning_plan.yaml")
-        raw_rows, raw_units, replayed = _raw_figures(plan, _resolve_raw_dir(plan))
+        raw_rows, raw_units = _raw_figures(plan, resolve_raw_dir(plan))
         log = _read_log(out / "cleaning_log.csv")
     except (PlanError, KeyError) as error:
         return {"error": f"Could not read the plan or the log: {error}"}
     except duckdb.Error as error:
-        return {"error": f"Could not replay the plan on the raw data: {error}"}
+        return {"error": f"Could not read the raw data: {error}"}
+    except OSError as error:
+        return {"error": f"Could not read a file: {error}"}
 
-    removed = sum(int(e["rows_affected"]) for e in log if e["type"] in REMOVING)
-    filled = sum(
-        int(e["rows_affected"]) for e in log if e["type"] == "fill_missing_days"
-    )
+    removed = sum(e["rows_affected"] for e in log if e["type"] in REMOVING)
+    filled = sum(e["rows_affected"] for e in log if e["type"] == "fill_missing_days")
+    units_removed = sum(e["units_removed"] for e in log)
+    units_changed = sum(e["units_changed"] for e in log)
+    sales = _parquet(out, "sales_daily")
     connection = duckdb.connect(config={"temp_directory": ""})
     try:
         checks = [_unique_keys(connection, out)]
         checks += [_parent_check(connection, out, *p) for p in _PARENTS]
-        sales = _parquet(out, "sales_daily")
-        actual_rows = connection.execute(f"SELECT count(*) FROM {sales}").fetchone()[0]
-        actual_units = connection.execute(
-            f"SELECT coalesce(sum({UNITS}), 0) FROM {sales}"
-        ).fetchone()[0]
+        checks.append(
+            _figures(
+                connection,
+                "row_counts",
+                f"SELECT {raw_rows} - {removed} + {filled} AS expected, "
+                f"count(*) AS actual FROM {sales}",
+                exact=True,
+                raw_rows=raw_rows,
+                logged_removed=removed,
+                logged_filled=filled,
+            )
+        )
+        checks.append(
+            _figures(
+                connection,
+                "unit_totals",
+                f"SELECT {_number(raw_units)} - {units_removed!r} + {units_changed!r} "
+                f"AS expected, coalesce(sum({UNITS}), 0) AS actual FROM {sales}",
+                raw_units=raw_units,
+                logged_removed=units_removed,
+                logged_changed=units_changed,
+            )
+        )
     finally:
         connection.close()
-    checks.append(
-        _figures(
-            "row_counts",
-            raw_rows - removed + filled,
-            actual_rows,
-            f"SELECT count(*) FROM {sales}",
-            exact=True,
-            raw_rows=raw_rows,
-            logged_removed=removed,
-            logged_filled=filled,
-        )
-    )
-    checks.append(
-        _figures(
-            "unit_totals",
-            raw_units,
-            actual_units,
-            f"SELECT sum({UNITS}) FROM {sales}",
-        )
-    )
-    checks.append(_log_check(replayed, out / "cleaning_log.csv"))
+    checks.append(_log_check(plan, out / "cleaning_log.csv"))
     return {"passed": all(c["passed"] for c in checks), "checks": checks}

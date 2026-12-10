@@ -25,5 +25,7 @@ target-version = "py311"
 select = ["E", "F", "I"]
 
 [tool.pytest.ini_options]
+addopts = "-m 'not stress'"
+markers = ["stress: large opt-in determinism tests"]
 pythonpath = ["."]
 testpaths = ["tests"]

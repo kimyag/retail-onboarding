@@ -16,7 +16,7 @@ from pathlib import Path
 
 import duckdb
 
-from server.db import connect_raw
+from server.db import connect_raw, quote
 
 DEFAULT_ROW_LIMIT = 200
 TOP_VALUES = 5
@@ -34,7 +34,7 @@ class FactError(Exception):
     """A problem the agent can read and act on."""
 
 
-def _json(value):
+def to_json(value):
     """Turn a DuckDB value into plain JSON-ready data."""
     if value is None or isinstance(value, bool | int | str):
         return value
@@ -47,14 +47,10 @@ def _json(value):
     if isinstance(value, bytes | bytearray):
         return value.hex()
     if isinstance(value, list | tuple):
-        return [_json(item) for item in value]
+        return [to_json(item) for item in value]
     if isinstance(value, dict):
-        return {str(key): _json(item) for key, item in value.items()}
+        return {str(key): to_json(item) for key, item in value.items()}
     return str(value)
-
-
-def _quote(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
 
 
 def _open() -> duckdb.DuckDBPyConnection:
@@ -66,23 +62,23 @@ def _open() -> duckdb.DuckDBPyConnection:
     return connect_raw(raw_dir)
 
 
-def _columns(connection, table: str) -> dict[str, str]:
+def table_columns(connection, table: str) -> dict[str, str]:
     """Column names and types of a table; raise FactError if it does not exist."""
     tables = [row[0] for row in connection.execute("SHOW TABLES").fetchall()]
     if table not in tables:
         raise FactError(f"Unknown table {table!r}. Tables: {sorted(tables)}")
-    rows = connection.execute(f"DESCRIBE {_quote(table)}").fetchall()
+    rows = connection.execute(f"DESCRIBE {quote(table)}").fetchall()
     return {row[0]: row[1] for row in rows}
 
 
-def _require_column(columns: dict[str, str], table: str, column: str) -> None:
+def require_column(columns: dict[str, str], table: str, column: str) -> None:
     if column not in columns:
         raise FactError(
             f"Unknown column {column!r} in table {table!r}. Columns: {list(columns)}"
         )
 
 
-def _tool(function):
+def tool(function):
     """Give the function a connection and turn errors into {"error": message}."""
 
     @wraps(function)
@@ -107,13 +103,13 @@ def _tool(function):
     return wrapper
 
 
-@_tool
+@tool
 def list_tables(connection) -> dict:
     """Each table with its row count, columns and types."""
     tables = []
     for (name,) in connection.execute("SHOW TABLES").fetchall():
-        columns = _columns(connection, name)
-        count = connection.execute(f"SELECT count(*) FROM {_quote(name)}").fetchone()[0]
+        columns = table_columns(connection, name)
+        count = connection.execute(f"SELECT count(*) FROM {quote(name)}").fetchone()[0]
         tables.append(
             {
                 "table": name,
@@ -124,15 +120,15 @@ def list_tables(connection) -> dict:
     return {"tables": tables}
 
 
-@_tool
+@tool
 def profile_table(connection, table: str) -> dict:
     """Per column: type, nulls, distinct, min, max, top values; plus sample rows."""
-    columns = _columns(connection, table)
-    source = _quote(table)
+    columns = table_columns(connection, table)
+    source = quote(table)
     total = connection.execute(f"SELECT count(*) FROM {source}").fetchone()[0]
     profiles = []
     for name, type_ in columns.items():
-        col = _quote(name)
+        col = quote(name)
         nulls, distinct = connection.execute(
             f"SELECT count(*) - count({col}), count(DISTINCT {col}) FROM {source}"
         ).fetchone()
@@ -147,16 +143,16 @@ def profile_table(connection, table: str) -> dict:
             low, high = connection.execute(
                 f"SELECT min({col}), max({col}) FROM {source}"
             ).fetchone()
-            profile["min"] = _json(low)
-            profile["max"] = _json(high)
+            profile["min"] = to_json(low)
+            profile["max"] = to_json(high)
         top = connection.execute(
             f"SELECT {col}, count(*) AS n FROM {source} WHERE {col} IS NOT NULL "
             f"GROUP BY {col} ORDER BY n DESC, {col} LIMIT {TOP_VALUES}"
         ).fetchall()
-        profile["top_values"] = [{"value": _json(v), "count": n} for v, n in top]
+        profile["top_values"] = [{"value": to_json(v), "count": n} for v, n in top]
         profiles.append(profile)
     cursor = connection.execute(f"SELECT * FROM {source} LIMIT {SAMPLE_ROWS}")
-    sample = [dict(zip(columns, _json(list(row)))) for row in cursor.fetchall()]
+    sample = [dict(zip(columns, to_json(list(row)))) for row in cursor.fetchall()]
     return {
         "table": table,
         "row_count": total,
@@ -191,7 +187,7 @@ def _coverage(dates: list[datetime.date]) -> dict:
     }
 
 
-@_tool
+@tool
 def date_coverage(
     connection, table: str, date_column: str, group_column: str | None = None
 ) -> dict:
@@ -200,15 +196,15 @@ def date_coverage(
     Runs of RANGE_MIN_DAYS or more missing dates come back as ranges in
     missing_ranges; shorter runs are listed in missing_dates.
     """
-    columns = _columns(connection, table)
-    _require_column(columns, table, date_column)
+    columns = table_columns(connection, table)
+    require_column(columns, table, date_column)
     if group_column is not None:
-        _require_column(columns, table, group_column)
-    date = _quote(date_column)
-    group = _quote(group_column) if group_column else "NULL"
+        require_column(columns, table, group_column)
+    date = quote(date_column)
+    group = quote(group_column) if group_column else "NULL"
     try:
         rows = connection.execute(
-            f"SELECT DISTINCT {group}, CAST({date} AS DATE) AS d FROM {_quote(table)} "
+            f"SELECT DISTINCT {group}, CAST({date} AS DATE) AS d FROM {quote(table)} "
             f"WHERE {date} IS NOT NULL ORDER BY 1, 2"
         ).fetchall()
     except duckdb.ConversionException as error:
@@ -229,12 +225,12 @@ def date_coverage(
         "date_column": date_column,
         "group_column": group_column,
         "groups": [
-            {"group": _json(key), **_coverage(days)} for key, days in by_group.items()
+            {"group": to_json(key), **_coverage(days)} for key, days in by_group.items()
         ],
     }
 
 
-@_tool
+@tool
 def run_sql(connection, sql: str, limit: int = DEFAULT_ROW_LIMIT) -> dict:
     """Run one SELECT or WITH statement and return at most `limit` rows."""
     if limit < 1:
@@ -257,7 +253,7 @@ def run_sql(connection, sql: str, limit: int = DEFAULT_ROW_LIMIT) -> dict:
         total += len(chunk)
     return {
         "columns": names,
-        "rows": [_json(list(row)) for row in rows],
+        "rows": [to_json(list(row)) for row in rows],
         "total_rows": total,
         "truncated": total > len(rows),
     }

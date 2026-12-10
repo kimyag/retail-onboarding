@@ -10,31 +10,29 @@ from pathlib import Path
 
 import duckdb
 
-from server.db import _GLOB_ESCAPES
+from server.db import literal, read_call
 from server.plan import STANDARD_TABLES
 
 _SALES = "derive_sales"
 _JOIN_COVERAGE = "check_join_coverage"
 
 
-def _read(path: Path) -> str:
-    text = str(path).translate(_GLOB_ESCAPES).replace("'", "''")
-    return f"read_parquet('{text}')"
-
-
 def _write(connection, table: str, path: Path) -> None:
     columns = ", ".join(STANDARD_TABLES[table])
-    target = str(path).replace("'", "''")
     connection.execute(
-        f"COPY (SELECT {columns} FROM derive_{table}) TO '{target}' (FORMAT parquet)"
+        f"COPY (SELECT {columns} FROM derive_{table}) TO {literal(str(path))} "
+        "(FORMAT parquet)"
     )
 
 
 def _entry(fix_id: str, kind: str, rows: int, reason: str, check: str) -> dict:
     return {
         "fix_id": fix_id,
+        "table": fix_id.split("-")[1],
         "type": kind,
         "rows_affected": rows,
+        "units_removed": 0.0,
+        "units_changed": 0.0,
         "reason": reason,
         "source_check": check,
     }
@@ -42,7 +40,7 @@ def _entry(fix_id: str, kind: str, rows: int, reason: str, check: str) -> dict:
 
 def _load(connection, table: str, path: Path) -> None:
     connection.execute(
-        f"CREATE OR REPLACE TABLE derive_{table} AS SELECT * FROM {_read(path)}"
+        f"CREATE OR REPLACE TABLE derive_{table} AS SELECT * FROM {read_call(path)}"
     )
 
 
@@ -219,7 +217,7 @@ def derive_tables(
     """
     connection.execute(
         f"CREATE OR REPLACE TABLE {_SALES} AS "
-        f"SELECT * FROM {_read(targets['sales_daily'])}"
+        f"SELECT * FROM {read_call(targets['sales_daily'])}"
     )
     log = _product(connection, plan, targets["product"])
     log += _store(connection, plan, targets["store"])

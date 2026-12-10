@@ -70,7 +70,7 @@ Every client's data is converted into four tables. The model stays small on purp
 | store | store_id | city, region, store_type, cluster, first_sale_date, last_sale_date | The sale dates show when a store opened or closed. |
 | calendar | date | day_of_week, is_holiday, holiday_name, event_name, all_stores_closed | One row per date in the data range. |
 
-Two rules apply to every table. First, flag, don't erase: a suspect value gets a flag, and only clear errors are removed. Second, every removed or changed row appears in the cleaning log with its reason.
+Two rules apply to every table. First, flag, don't erase: a suspect value gets a flag, and only clear errors are removed. Second, every fix appears in the cleaning log with its reason, the number of rows it affected and the units it removed or changed.
 
 ## Outputs
 
@@ -139,7 +139,7 @@ The server is written in Python with the official MCP SDK and DuckDB. It has fou
 | check_join_coverage | Retail check | child table, parent table, key | Keys in one table that are missing from the other, such as sold items with no product record |
 | check_units | Retail check | table, quantity column | Items with fractional quantities, which suggests sale by weight |
 | apply_plan | Action | plan_path (the cleaning plan file), output_dir (a new folder under runs/) | The four standard tables as Parquet files (with the derived columns, and any table the plan does not map built from sales_daily), cleaning_plan.yaml, cleaning_log.csv and an extras/ folder for unused raw files. Returns the row counts, or {"error"} naming the key to change |
-| validate_clean | Action | output_dir (the folder apply_plan wrote) | Pass or fail for each check: unique_keys, sku_in_product, store_in_store, date_in_calendar (every key present in its parent table), row_counts that reconcile, unit_totals equal to raw totals minus logged removals, and log_matches_plan (the cleaning log holds exactly the entries a replay of the plan makes) |
+| validate_clean | Action | output_dir (the folder apply_plan wrote) | Pass or fail for each check: unique_keys, sku_in_product, store_in_store, date_in_calendar (every key present in its parent table), row_counts that reconcile, unit_totals equal to the raw total minus the logged removals plus the logged scale changes (row_counts and unit_totals report the expected and actual values), and log_matches_plan (one log line per plan fix in order, with the same fix id, type and table, followed by the expected derived steps; it does not compare row or unit values, which row_counts and unit_totals check against the data). A malformed cleaning_log.csv gives {"error"} |
 | save_mapping | Memory | client column, sample values, target column, reason | Confirmation |
 | search_mappings | Memory | client column, sample values | The closest past mappings, with their reasons |
 
