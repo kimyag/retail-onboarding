@@ -42,6 +42,8 @@ jobs:
     environment: agents
     permissions:
       contents: read
+      # The workflow's own token labels and comments on a pull request handed to the owner.
+      pull-requests: write
     steps:
       - name: Check out main
         uses: actions/checkout@v7
@@ -49,9 +51,12 @@ jobs:
           persist-credentials: false
 
       # A merge with the workflow's own token would not start CI on main or the queue. One with
-      # AGENT_PAT, from the owner's account, does. This job never checks out or runs pull request code.
+      # AGENT_PAT, from the owner's account, does. The needs-human label and comment for a dependency
+      # change use the workflow's own token, so they come from github-actions[bot] and GitHub notifies
+      # the owner. This job never checks out or runs pull request code.
       - name: Merge what Codex and every check passed
         env:
           GH_TOKEN: ${{ secrets.AGENT_PAT }}
+          BOT_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: python3 .github/scripts/agentloop.py merge

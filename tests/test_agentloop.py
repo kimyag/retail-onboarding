@@ -195,12 +195,8 @@ def test_round_3_adds_needs_human_and_does_not_fix(fakes):
 
     _, _, calls, _ = plan(fakes, reviews=reviews, comments=comments)
 
-    assert writes(calls) == [
-        {
-            "method": "POST",
-            "path": f"repos/{REPO}/issues/7/labels",
-            "args": writes(calls)[0]["args"],
-        }
+    assert [(c["method"], c["path"]) for c in writes(calls)] == [
+        ("POST", f"repos/{REPO}/issues/7/labels")
     ]
     assert "labels[]=needs-human" in writes(calls)[0]["args"]
     assert not (fakes.root / "fix-input").exists()
@@ -452,11 +448,54 @@ def pull(number, ref, repo=REPO):
     return {"number": number, "head": {"ref": ref, "repo": {"full_name": repo}}}
 
 
-def queue(fakes, issues, pulls=(), closed=()):
-    data = {ISSUES: list(issues), PULLS: list(pulls)}
+MAIN_SHA = "c" * 40
+CI_RUNS = (
+    f"GET repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push"
+    f"&head_sha={MAIN_SHA}&per_page=20"
+)
+CLOSED_ISSUES = (
+    f"GET repos/{REPO}/issues?state=closed&sort=updated&direction=desc&per_page=100"
+)
+CLOSED_PULLS = (
+    f"GET repos/{REPO}/pulls?state=closed&base=main&sort=updated&direction=desc"
+    "&per_page=100"
+)
+AGENT_TOKEN, BOT_TOKEN = "agent-pat", "bot-token"
+
+
+def ci_run(status="completed", conclusion="success", id_=1):
+    url = f"https://github.com/{REPO}/actions/runs/{id_}"
+    return {"id": id_, "status": status, "conclusion": conclusion, "html_url": url}
+
+
+def queue(
+    fakes,
+    issues,
+    pulls=(),
+    closed=(),
+    runs=None,
+    closed_issues=(),
+    closed_pulls=(),
+    comments=None,
+    fail=None,
+):
+    """Run the queue. By default CI on main passed and no phase has just finished."""
+    data = {
+        ISSUES: list(issues),
+        PULLS: list(pulls),
+        f"GET repos/{REPO}/branches/main": {"commit": {"sha": MAIN_SHA}},
+        CI_RUNS: {"workflow_runs": [ci_run()] if runs is None else list(runs)},
+        CLOSED_ISSUES: list(closed_issues),
+        CLOSED_PULLS: list(closed_pulls),
+    }
     for number in closed:
         data[f"GET repos/{REPO}/issues/{number}"] = {"state": "closed"}
-    return fakes.run("queue", {}, data)
+    for number, items in (comments or {}).items():
+        data[f"GET repos/{REPO}/issues/{number}/comments?per_page=100"] = list(items)
+    env = {"GH_TOKEN": AGENT_TOKEN, "BOT_TOKEN": BOT_TOKEN}
+    if fail:
+        env["FAKE_GH_FAIL"] = fail
+    return fakes.run("queue", env, data)
 
 
 def labeled(calls):
@@ -666,3 +705,269 @@ def test_parse_depends_reads_numbers_or_none(body, depends):
 @pytest.mark.parametrize("body", list(UNREADABLE.values()) + ["", None])
 def test_parse_depends_refuses_anything_else(body):
     assert agentloop.parse_depends(body) is None
+
+
+# queue: CI on main, and the pause after a phase
+
+VARIABLE = f"repos/{REPO}/actions/variables/AUTO_QUEUE"
+PHASE_TEXT = "Phase complete. Review it, then set AUTO_QUEUE to true to continue."
+
+
+def closed_issue(number, milestone, closed_at):
+    return {
+        "number": number,
+        "milestone": {"number": milestone, "title": f"Phase {milestone}"},
+        "closed_at": closed_at,
+    }
+
+
+def merged_pull(number, closes, merged_at):
+    return {"number": number, "merged_at": merged_at, "body": f"Closes #{closes}.\n"}
+
+
+def queue_comment(marker, user="github-actions[bot]"):
+    return {"user": {"login": user}, "body": f"{marker}\nSome text."}
+
+
+def posted(calls):
+    """(path, body, token) of each comment the queue posted."""
+    return [
+        (c["path"], c["args"][-1], c["token"])
+        for c in calls
+        if c["method"] == "POST" and c["path"].endswith("/comments")
+    ]
+
+
+def red_marker():
+    return agentloop.RED_MAIN_MARKER.format(MAIN_SHA)
+
+
+def phase_marker(milestone):
+    return agentloop.PHASE_MARKER.format(milestone)
+
+
+@pytest.mark.parametrize(
+    "runs",
+    [[], [ci_run(status="in_progress", conclusion=None)], [ci_run(status="queued")]],
+    ids=["not-started", "running", "queued"],
+)
+def test_queue_waits_until_ci_on_main_finishes(fakes, runs):
+    code, _, calls, text = queue(fakes, [issue(6)], runs=runs)
+
+    assert code == 0, text
+    assert writes(calls) == []
+    assert f"CI on main ({MAIN_SHA[:10]}) has not finished." in text
+
+
+def test_queue_reads_ci_with_the_workflow_token_and_labels_with_agent_pat(fakes):
+    code, _, calls, text = queue(fakes, [issue(6)])
+
+    assert code == 0, text
+    [ci] = [c for c in calls if "/actions/workflows/ci.yml/runs" in c["path"]]
+    assert ci["token"] == BOT_TOKEN
+    [label] = writes(calls)
+    assert label["token"] == AGENT_TOKEN
+    assert labeled(calls) == started(6)
+
+
+def test_queue_counts_the_latest_ci_run_on_main(fakes):
+    runs = [ci_run(conclusion="failure", id_=1), ci_run(id_=2)]
+
+    code, _, calls, text = queue(fakes, [issue(6)], runs=runs)
+
+    assert code == 0, text
+    assert labeled(calls) == started(6)
+
+
+def test_queue_reports_a_red_main_on_the_last_merged_pull_request(fakes):
+    pulls = [
+        merged_pull(40, 13, "2026-12-10T01:00:00Z"),
+        merged_pull(41, 6, "2026-12-10T02:00:00Z"),
+        {"number": 42, "merged_at": None, "body": "Closes #9."},
+    ]
+
+    code, _, calls, text = queue(
+        fakes,
+        [issue(6)],
+        runs=[ci_run(conclusion="failure", id_=7)],
+        closed_pulls=pulls,
+        comments={41: []},
+    )
+
+    assert code == 0, text
+    assert labeled(calls) == []
+    [(path, body, token)] = posted(calls)
+    assert path == f"repos/{REPO}/issues/41/comments"
+    assert token == BOT_TOKEN
+    assert red_marker() in body
+    assert f"https://github.com/{REPO}/actions/runs/7" in body
+    assert f"::warning::CI failed on main at {MAIN_SHA[:10]}." in text
+
+
+@pytest.mark.parametrize(
+    "existing, posts",
+    [
+        ([queue_comment(red_marker())], 0),
+        ([queue_comment(red_marker(), user="someone")], 1),
+        ([queue_comment(agentloop.RED_MAIN_MARKER.format("d" * 40))], 1),
+    ],
+    ids=["already-reported", "marker-from-a-person", "older-failure"],
+)
+def test_queue_reports_each_red_main_once(fakes, existing, posts):
+    code, _, calls, text = queue(
+        fakes,
+        [issue(6)],
+        runs=[ci_run(conclusion="failure")],
+        closed_pulls=[merged_pull(41, 6, "2026-12-10T02:00:00Z")],
+        comments={41: existing},
+    )
+
+    assert code == 0, text
+    assert labeled(calls) == []
+    assert len(posted(calls)) == posts
+
+
+def test_queue_starts_nothing_on_a_red_main_with_no_merged_pull_request(fakes):
+    runs = [ci_run(conclusion="cancelled")]
+
+    code, _, calls, text = queue(fakes, [issue(6)], runs=runs)
+
+    assert code == 0, text
+    assert writes(calls) == []
+    assert "::warning::CI failed on main" in text
+
+
+PHASE_2_DONE = dict(
+    closed_issues=[
+        closed_issue(13, 1, "2026-12-10T00:54:00Z"),
+        closed_issue(6, 2, "2026-12-10T01:20:00Z"),
+    ],
+    closed_pulls=[
+        merged_pull(36, 21, "2026-12-10T01:00:00Z"),
+        merged_pull(37, 6, "2026-12-10T01:20:00Z"),
+    ],
+)
+
+
+def test_queue_pauses_when_the_last_issue_of_a_phase_closes(fakes):
+    code, outputs, calls, text = queue(
+        fakes, [issue(16, milestone=3)], comments={37: []}, **PHASE_2_DONE
+    )
+
+    assert code == 0, text
+    assert labeled(calls) == []
+    variable, note = writes(calls)
+    assert (variable["method"], variable["path"]) == ("PATCH", VARIABLE)
+    assert variable["args"][-2:] == ["-f", "value=false"]
+    assert variable["token"] == AGENT_TOKEN
+    assert note["path"] == f"repos/{REPO}/issues/37/comments"
+    assert note["token"] == BOT_TOKEN
+    assert phase_marker(2) in note["args"][-1]
+    assert PHASE_TEXT in note["args"][-1]
+    assert outputs["paused"] == "2"
+    assert "Phase 2 is complete. Set AUTO_QUEUE to false" in text
+
+
+def test_queue_goes_on_once_the_phase_comment_is_there(fakes):
+    code, _, calls, text = queue(
+        fakes,
+        [issue(16, milestone=3)],
+        comments={37: [queue_comment(phase_marker(2))]},
+        **PHASE_2_DONE,
+    )
+
+    assert code == 0, text
+    assert labeled(calls) == started(16)
+
+
+@pytest.mark.parametrize(
+    "existing",
+    [
+        [queue_comment(phase_marker(2), user="someone")],
+        [queue_comment(phase_marker(1))],
+    ],
+    ids=["marker-from-a-person", "other-phase"],
+)
+def test_queue_trusts_only_its_own_phase_comment(fakes, existing):
+    code, _, calls, text = queue(
+        fakes, [issue(16, milestone=3)], comments={37: existing}, **PHASE_2_DONE
+    )
+
+    assert code == 0, text
+    assert labeled(calls) == []
+    assert [c["method"] for c in writes(calls)] == ["PATCH", "POST"]
+
+
+def test_queue_does_not_pause_while_the_phase_has_open_issues(fakes):
+    issues = [issue(8, "#16", milestone=2), issue(16, milestone=3)]
+
+    code, _, calls, text = queue(fakes, issues, **PHASE_2_DONE)
+
+    assert code == 0, text
+    assert labeled(calls) == started(16)
+
+
+def test_queue_looks_at_the_issue_closed_last(fakes):
+    closed = [
+        closed_issue(13, 1, "2026-12-10T02:00:00Z"),
+        closed_issue(6, 2, "2026-12-10T01:00:00Z"),
+        {"number": 50, "milestone": None, "closed_at": "2026-12-10T03:00:00Z"},
+        {**closed_issue(37, 2, "2026-12-10T04:00:00Z"), "pull_request": {}},
+    ]
+    pulls = [merged_pull(36, 13, "2026-12-10T02:00:00Z")]
+
+    code, _, calls, text = queue(
+        fakes,
+        [issue(16, milestone=2)],
+        closed_issues=closed,
+        closed_pulls=pulls,
+        comments={36: []},
+    )
+
+    assert code == 0, text
+    [(path, body, _)] = posted(calls)
+    assert path == f"repos/{REPO}/issues/36/comments"
+    assert phase_marker(1) in body
+
+
+def test_queue_comments_on_the_issue_when_no_pull_request_closed_it(fakes):
+    code, _, calls, text = queue(
+        fakes,
+        [issue(16, milestone=3)],
+        closed_issues=[closed_issue(6, 2, "2026-12-10T01:20:00Z")],
+        comments={6: []},
+    )
+
+    assert code == 0, text
+    [(path, body, _)] = posted(calls)
+    assert path == f"repos/{REPO}/issues/6/comments"
+    assert PHASE_TEXT in body
+
+
+def test_queue_does_not_say_it_paused_when_the_variable_cannot_be_set(fakes):
+    code, _, calls, text = queue(
+        fakes,
+        [issue(16, milestone=3)],
+        comments={37: []},
+        fail=f"PATCH {VARIABLE}",
+        **PHASE_2_DONE,
+    )
+
+    assert code != 0
+    assert posted(calls) == []
+    assert labeled(calls) == []
+
+
+def test_queue_reports_a_red_main_before_a_finished_phase(fakes):
+    code, _, calls, text = queue(
+        fakes,
+        [issue(16, milestone=3)],
+        runs=[ci_run(conclusion="failure")],
+        comments={37: []},
+        **PHASE_2_DONE,
+    )
+
+    assert code == 0, text
+    assert [c["method"] for c in writes(calls)] == ["POST"]
+    [(_, body, _)] = posted(calls)
+    assert red_marker() in body

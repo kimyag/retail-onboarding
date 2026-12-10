@@ -9,7 +9,8 @@ See docs/automation.md.
               commit, check, write a patch.
   publish-pr  claude-implement.yml: apply the patch, push a new branch, open the PR.
   push-fix    claude-fix.yml: apply the patch on the PR's branch and push it.
-  queue       queue.yml: add implement-ready to the next issue that is ready.
+  queue       queue.yml: add implement-ready to the next issue that is ready, after CI
+              on main passed; pause when a phase is complete.
   merge       merge.yml: merge Claude's pull requests that Codex and every check passed.
 
 Inputs come from environment variables. Results go to $GITHUB_OUTPUT.
@@ -47,6 +48,17 @@ QUEUE_SKIP_LABELS = {"implement-ready", "needs-human", "manual"}
 # The repository is public, so anyone can open an issue. The queue starts only
 # issues opened by people with access to the repository.
 QUEUE_AUTHORS = {"OWNER", "MEMBER", "COLLABORATOR"}
+# The queue's comments come from the workflow's own token, so GitHub notifies the
+# owner. Their hidden markers are trusted only from this account.
+QUEUE_BOT = "github-actions[bot]"
+CI_WORKFLOW = "ci.yml"
+PHASE_MARKER = "<!-- queue: phase complete, milestone {} -->"
+RED_MAIN_MARKER = "<!-- queue: CI failed on main, {} -->"
+PHASE_MESSAGE = (
+    "Phase complete. Review it, then set AUTO_QUEUE to true to continue.\n\n"
+    "Setting the variable starts nothing by itself: then run "
+    "`gh workflow run queue.yml`."
+)
 DEPENDS_HEADING_RE = re.compile(r"^#{1,6}[ \t]*depends on[ \t]*:?[ \t]*$", re.I)
 DEPENDS_LINE_RE = re.compile(
     r"^[ \t]*(?:\*\*)?depends on(?::\*\*|\*\*:|:)[ \t]*(.*)$", re.IGNORECASE
@@ -102,7 +114,7 @@ def set_output(name, value):
             out.write(f"{name}={value}\n")
 
 
-def run(cmd, *, check=True, timeout=None, input_text=None, text=True):
+def run(cmd, *, check=True, timeout=None, input_text=None, text=True, extra_env=None):
     result = subprocess.run(
         cmd,
         capture_output=True,
@@ -110,6 +122,7 @@ def run(cmd, *, check=True, timeout=None, input_text=None, text=True):
         timeout=timeout,
         input=input_text,
         check=False,
+        env={**os.environ, **extra_env} if extra_env else None,
     )
     if check and result.returncode != 0:
         stderr = result.stderr if text else os.fsdecode(result.stderr)
@@ -671,8 +684,138 @@ def queue_order(issue):
     return (milestone.get("number", float("inf")), issue["number"])
 
 
+def bot_gh(*args):
+    """gh with the workflow's own token: comments come from github-actions[bot]."""
+    result = run(["gh", *args], extra_env={"GH_TOKEN": env("BOT_TOKEN")})
+    return json.loads(result.stdout or "null")
+
+
+def has_marker(repo, number, marker):
+    """The queue already left this marker on the issue or pull request."""
+    return any(
+        c["user"]["login"] == QUEUE_BOT and marker in (c.get("body") or "")
+        for c in gh_list(f"repos/{repo}/issues/{number}/comments?per_page=100")
+    )
+
+
+def last_merged_pull(repo, closes=None):
+    """The most recently merged pull request into main; with closes, one that closed
+    that issue. None when there is none among the last 100 closed."""
+    pulls = gh_json(
+        "api",
+        f"repos/{repo}/pulls?state=closed&base=main&sort=updated&direction=desc"
+        "&per_page=100",
+    )
+    merged = [p for p in pulls or [] if p.get("merged_at")]
+    if closes is not None:
+        merged = [
+            p
+            for p in merged
+            if any(
+                int(m.group(3)) == closes
+                for m in CLOSING_RE.finditer(p.get("body") or "")
+            )
+        ]
+    return max(merged, key=lambda p: p["merged_at"], default=None)
+
+
+def main_ci(repo):
+    """The latest CI run on main's head: (passed, waiting or failed, sha, run)."""
+    branch = gh_json("api", f"repos/{repo}/branches/main")
+    sha = require(SHA_RE, branch["commit"]["sha"], "main's head commit")
+    found = bot_gh(
+        "api",
+        f"repos/{repo}/actions/workflows/{CI_WORKFLOW}/runs?branch=main&event=push"
+        f"&head_sha={sha}&per_page=20",
+    )
+    runs = sorted(found.get("workflow_runs") or [], key=lambda r: r["id"])
+    if not runs:
+        return "waiting", sha, None
+    latest = runs[-1]  # a re-run keeps its id and updates its result
+    if latest["status"] != "completed":
+        return "waiting", sha, latest
+    return ("passed" if latest["conclusion"] == "success" else "failed"), sha, latest
+
+
+def report_red_main(repo, sha, ci_run):
+    """Say once, on the last merged pull request, that CI failed on main."""
+    print(f"::warning::CI failed on main at {sha[:10]}. Nothing new starts.")
+    pull = last_merged_pull(repo)
+    if pull is None:
+        return
+    marker = RED_MAIN_MARKER.format(sha)
+    if has_marker(repo, pull["number"], marker):
+        print(f"The failure is already reported on #{pull['number']}.")
+        return
+    bot_gh(
+        "api",
+        "--method",
+        "POST",
+        f"repos/{repo}/issues/{pull['number']}/comments",
+        "-f",
+        f"body={marker}\nCI failed on main at {sha[:10]}: {ci_run['html_url']}\n\n"
+        "The queue starts no new issue until CI on main passes. Fix main, or re-run CI "
+        "if the failure was a fluke; the queue continues when CI on main passes.",
+    )
+    notice(f"Reported the failure on #{pull['number']}.")
+
+
+def pause_after_phase(repo, open_issues):
+    """Pause the queue once when the milestone of the last closed issue is done.
+
+    Returns True when the queue pauses. The comment's marker records that the owner
+    was told, so the queue goes on once AUTO_QUEUE is true again.
+    """
+    closed = [
+        i
+        for i in gh_json(
+            "api",
+            f"repos/{repo}/issues?state=closed&sort=updated&direction=desc"
+            "&per_page=100",
+        )
+        or []
+        if "pull_request" not in i and i.get("milestone") and i.get("closed_at")
+    ]
+    if not closed:
+        return False
+    last = max(closed, key=lambda i: i["closed_at"])
+    milestone = last["milestone"]
+    if any(
+        (i.get("milestone") or {}).get("number") == milestone["number"]
+        for i in open_issues
+    ):
+        return False
+    pull = last_merged_pull(repo, closes=last["number"])
+    target = pull["number"] if pull else last["number"]
+    marker = PHASE_MARKER.format(milestone["number"])
+    if has_marker(repo, target, marker):
+        return False
+    # The variable first: if setting it fails, no comment says the queue paused, and
+    # the next run tries again.
+    run(
+        ["gh", "api", "--method", "PATCH"]
+        + [f"repos/{repo}/actions/variables/AUTO_QUEUE"]
+        + ["-f", "name=AUTO_QUEUE", "-f", "value=false"]
+    )
+    bot_gh(
+        "api",
+        "--method",
+        "POST",
+        f"repos/{repo}/issues/{target}/comments",
+        "-f",
+        f"body={marker}\n{PHASE_MESSAGE}",
+    )
+    notice(
+        f"{milestone['title']} is complete. Set AUTO_QUEUE to false and commented on"
+        f" #{target}. Nothing new starts."
+    )
+    set_output("paused", milestone["number"])
+    return True
+
+
 def cmd_queue():
-    """Add implement-ready to the next ready issue, if nothing else is in progress."""
+    """Add implement-ready to the next ready issue, if nothing else is in progress,
+    CI on main passed, and no phase just finished."""
     repo = env("REPO")
     items = gh_list(f"repos/{repo}/issues?state=open&per_page=100")
     issues = sorted((i for i in items if "pull_request" not in i), key=queue_order)
@@ -692,6 +835,19 @@ def cmd_queue():
             number = pull["number"]
             notice(f"Claude's pull request #{number} is open. Nothing new starts.")
             return
+
+    ci, sha, ci_run = main_ci(repo)
+    if ci == "waiting":
+        notice(
+            f"CI on main ({sha[:10]}) has not finished. The queue runs again when it"
+            " does."
+        )
+        return
+    if ci == "failed":
+        report_red_main(repo, sha, ci_run)
+        return
+    if pause_after_phase(repo, issues):
+        return
 
     states = {}
 
@@ -827,16 +983,26 @@ def merge_pull(repo, number):
     }
     dependencies = sorted(names & DEPENDENCY_FILES)
     if dependencies:
-        run(
-            ["gh", "api", "--method", "POST", f"repos/{repo}/issues/{number}/labels"]
-            + ["-f", "labels[]=needs-human"]
+        # The workflow's own token, so the label and comment come from
+        # github-actions[bot] and GitHub notifies the owner; AGENT_PAT acts as the
+        # owner, who is not notified of their own comments.
+        bot_gh(
+            "api",
+            "--method",
+            "POST",
+            f"repos/{repo}/issues/{number}/labels",
+            "-f",
+            "labels[]=needs-human",
         )
         changed = " and ".join(f"`{name}`" for name in dependencies)
-        run(
-            ["gh", "api", "--method", "POST", f"repos/{repo}/issues/{number}/comments"]
-            + ["-f", f"body=Not merged automatically: this pull request changes "
-               f"{changed}, so a person reviews its dependencies. Merge it by hand, "
-               "or close it."]
+        bot_gh(
+            "api",
+            "--method",
+            "POST",
+            f"repos/{repo}/issues/{number}/comments",
+            "-f",
+            f"body=Not merged automatically: this pull request changes {changed}, so a"
+            " person reviews its dependencies. Merge it by hand, or close it.",
         )
         notice(f"#{number} changes {', '.join(dependencies)}. Added needs-human.")
         return
