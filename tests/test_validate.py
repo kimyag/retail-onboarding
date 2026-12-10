@@ -333,6 +333,19 @@ def test_log_check_does_not_compare_row_values(clean):
     assert "log_matches_plan" not in failed(result)
 
 
+def test_repeated_applies_log_the_same_values(tmp_path):
+    logs = []
+    for index in range(3):
+        folder = tmp_path / str(index)
+        folder.mkdir()
+        out = make_clean(folder)
+        assert validate_clean(str(out))["passed"]
+        logs.append((out / "cleaning_log.csv").read_text())
+    assert logs[0] == logs[1] == logs[2]
+
+
+# Run the large determinism tests with: uv run pytest -m stress
+@pytest.mark.stress
 def test_the_same_plan_applied_three_times_logs_the_same_values_and_passes(tmp_path):
     # Enough rows for DuckDB to add them up in parallel, where a float total can
     # change in its last digits from one run to the next.

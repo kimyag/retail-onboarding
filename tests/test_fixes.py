@@ -65,6 +65,20 @@ def test_drop_duplicates(tmp_path):
     assert result["rows_removed"] == 1
 
 
+def test_shuffled_duplicates_keep_first_row_in_file_order(tmp_path):
+    body = (
+        "2024-01-02,1,b,20,false\n"
+        "2024-01-01,1,a,10,false\n"
+        "2024-01-02,1,b,21,false\n"
+        "2024-01-01,1,a,11,false\n"
+    )
+    _, sales, log = run(tmp_path, body, [fix("drop_duplicates")])
+    assert [(row[2], row[3]) for row in sales] == [("a", 10), ("b", 20)]
+    assert log[0]["rows_affected"] == "2"
+
+
+# Run the large determinism tests with: uv run pytest -m stress
+@pytest.mark.stress
 def test_drop_duplicates_keeps_the_first_row_in_file_order(tmp_path):
     # A large shuffled file: many rows share a key, and the units say which one
     # came first. The kept row is the first in the file, on every run.
