@@ -28,6 +28,7 @@ def _write(connection, table: str, path: Path) -> None:
 def _entry(fix_id: str, kind: str, rows: int, reason: str, check: str) -> dict:
     return {
         "fix_id": fix_id,
+        "table": fix_id.split("-")[1],
         "type": kind,
         "rows_affected": rows,
         "units_removed": 0.0,

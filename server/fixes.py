@@ -17,12 +17,16 @@ from server.plan import FIX_TYPES, KEYS, STANDARD_TABLES, PlanError
 
 LOG_COLUMNS = [
     "fix_id", "type", "rows_affected", "units_removed", "units_changed",
-    "reason", "source_check",
+    "reason", "source_check", "table",
 ]  # fmt: skip
 # Units are units_sold minus units_returned. split_returns moves units from one to
 # the other, so it leaves the total as it was.
 UNITS = "coalesce(units_sold, 0) - coalesce(units_returned, 0)"
 REMOVING = {"drop_duplicates", "drop_rows"}
+# The logged units are summed as exact decimals, so the same rows give the same
+# total on every run, in whatever order the threads add them. 16 decimal places
+# keep each value well below a float's precision.
+_EXACT = "DECIMAL(38, 16)"
 _TABLE = "sales"
 _COLUMNS = list(STANDARD_TABLES["sales_daily"])
 _ROW = "_rn"  # the position of the row in the file, kept through the fixes
@@ -58,10 +62,26 @@ def check_filter(connection, where: str, fix_id: str) -> str:
     return condition
 
 
-def _units(connection) -> float:
-    return connection.execute(
-        f"SELECT coalesce(sum({UNITS}), 0) FROM {_TABLE}"
-    ).fetchone()[0]
+def _exact_sum(connection, expression: str, condition: str, params, fix_id) -> float:
+    """The exact sum of expression over the rows that match condition.
+
+    Raise PlanError when one of the values is NaN or infinite: the units a fix
+    removes or changes there cannot be logged, and the run would not reconcile.
+    """
+    # The CASE keeps NaN and infinity away from the cast, which refuses them.
+    total, bad = connection.execute(
+        f"SELECT CAST(coalesce(sum(CASE WHEN isfinite(x) THEN CAST(x AS {_EXACT}) "
+        f"END), 0) AS DOUBLE), count(*) FILTER (WHERE NOT isfinite(x)) "
+        f"FROM (SELECT {expression} AS x FROM {_TABLE} WHERE {condition})",
+        params,
+    ).fetchone()
+    if bad:
+        raise PlanError(
+            f"fixes {fix_id}: {bad} of the rows it removes or changes have NaN or "
+            "infinite units, so the change cannot be logged. Leave those rows out "
+            "of where, or correct them in the source."
+        )
+    return total
 
 
 def _count(connection, condition: str) -> int:
@@ -69,14 +89,21 @@ def _count(connection, condition: str) -> int:
     return connection.execute(sql).fetchone()[0]
 
 
-def _drop_duplicates(connection, fix: dict, condition: str) -> int:
+def _duplicates(fix: dict, condition: str) -> str:
+    """The condition for the rows drop_duplicates removes: every targeted row
+    but the first of its key, in file order."""
     keys = fix.get("keys") or KEYS["sales_daily"]
     group = ", ".join(quote(k) for k in keys)
-    return connection.execute(
-        f"DELETE FROM {_TABLE} WHERE {_ROW} IN (SELECT {_ROW} FROM ("
+    return (
+        f"{_ROW} IN (SELECT {_ROW} FROM ("
         f"SELECT {_ROW}, row_number() OVER (PARTITION BY {group} ORDER BY {_ROW}) "
-        f"AS n "
-        f"FROM {_TABLE} WHERE {condition}) WHERE n > 1)"
+        f"AS n FROM {_TABLE} WHERE {condition}) WHERE n > 1)"
+    )
+
+
+def _drop_duplicates(connection, fix: dict, condition: str) -> int:
+    return connection.execute(
+        f"DELETE FROM {_TABLE} WHERE {_duplicates(fix, condition)}"
     ).fetchone()[0]
 
 
@@ -160,6 +187,28 @@ def _drop_rows(connection, fix: dict, condition: str) -> int:
     return connection.execute(f"DELETE FROM {_TABLE} WHERE {condition}").fetchone()[0]
 
 
+def _unit_effect(connection, fix: dict, condition: str) -> tuple[float, float]:
+    """(units_removed, units_changed) for a fix, from the rows it targets, before
+    it runs. Only drop_duplicates and drop_rows remove units and only scale_value
+    changes them, so every other fix logs 0."""
+    kind, fix_id = fix["type"], fix["id"]
+    if kind == "drop_rows":
+        return _exact_sum(connection, UNITS, condition, [], fix_id), 0.0
+    if kind == "drop_duplicates":
+        rows = _duplicates(fix, condition)
+        return _exact_sum(connection, UNITS, rows, [], fix_id), 0.0
+    if kind == "scale_value":
+        column = quote(fix["column"])
+        # The same product as the UPDATE. Returned units count against the units,
+        # so scaling units_returned changes them the other way.
+        sign = "-" if fix["column"] == "units_returned" else ""
+        delta = f"{sign}(CAST({column} * ? AS DOUBLE) - {column})"
+        rows = f"{condition} AND {column} IS NOT NULL"
+        factor = [float(fix["factor"])]
+        return 0.0, _exact_sum(connection, delta, rows, factor, fix_id)
+    return 0.0, 0.0
+
+
 _APPLY = {
     "drop_duplicates": _drop_duplicates,
     "recode_key": _recode_key,
@@ -179,7 +228,8 @@ def apply_fixes(
     """Apply the plan's fixes to the sales_daily Parquet file and rewrite it.
 
     Returns one log entry for each fix, in order, with the units each one
-    removed (drop_duplicates, drop_rows) or changed (the others). The option
+    removed (drop_duplicates, drop_rows) or changed (scale_value), and 0 for the
+    fixes that cannot change units. The option
     fill_missing_days_with_zero adds a fix_missing_days entry at the end.
     """
     fixes = list(plan["fixes"])
@@ -205,22 +255,21 @@ def apply_fixes(
     log = []
     for fix in fixes:
         condition = check_filter(connection, fix.get("where", "true"), fix["id"])
-        before = _units(connection)
         try:
+            removed, changed = _unit_effect(connection, fix, condition)
             affected = _APPLY[fix["type"]](connection, fix, condition)
         except duckdb.Error as error:
             raise PlanError(f"fixes {fix['id']}: {error}") from error
-        change = _units(connection) - before
-        removing = fix["type"] in REMOVING
         log.append(
             {
                 "fix_id": fix["id"],
                 "type": fix["type"],
                 "rows_affected": affected,
-                "units_removed": 0.0 - change if removing else 0.0,
-                "units_changed": 0.0 if removing else change,
+                "units_removed": removed,
+                "units_changed": changed,
                 "reason": fix["reason"],
                 "source_check": fix["check"],
+                "table": "sales_daily",
             }
         )
     connection.execute(

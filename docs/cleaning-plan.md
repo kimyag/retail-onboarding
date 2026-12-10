@@ -56,10 +56,10 @@ Stores and items in `sales_daily` that are missing from a mapped store or produc
 
 - `sales_daily.parquet`, `product.parquet`, `store.parquet`, `calendar.parquet`, with the columns of docs/data-model.md.
 - `cleaning_plan.yaml`, a copy of the plan.
-- `cleaning_log.csv`: one line for each fix, in order, then one for each derived step, with `fix_id`, `type`, `rows_affected`, `units_removed`, `units_changed`, `reason` and `source_check`. Units are `units_sold` minus `units_returned`. `units_removed` is the units of the rows a removing fix (`drop_duplicates`, `drop_rows`) took out, and `units_changed` the change in units made by any other fix (`scale_value`); both are 0 for the derived steps.
+- `cleaning_log.csv`: one line for each fix, in order, then one for each derived step, with `fix_id`, `type`, `rows_affected`, `units_removed`, `units_changed`, `reason`, `source_check` and `table`. Units are `units_sold` minus `units_returned`. `units_removed` is the units of the rows a removing fix (`drop_duplicates`, `drop_rows`) took out, and `units_changed` the change in units that `scale_value` made to the rows it targets. Both are 0 for the fixes that cannot change units (`recode_key`, `split_returns`, `set_flag`, `fill_missing_days`, `fix_date_format`) and for the derived steps. The units come from the targeted rows. `log_matches_plan` checks the ordered fix ids, types and tables and the expected derived steps; it does not replay the plan or compare row or unit values. `row_counts` compares row totals exactly and `unit_totals` compares unit totals within a small tolerance.
 - `extras/`: every raw file that no table uses, such as an oil price file, copied unchanged.
 
-A bad plan, or a file that cannot be read or written, gives `{"error": message}` that names the key to change.
+A bad plan, or a file that cannot be read or written, gives `{"error": message}` that names the key to change. So does a removing fix or `scale_value` whose targeted rows hold NaN or infinite units, since that change cannot be logged.
 
 ## Example
 

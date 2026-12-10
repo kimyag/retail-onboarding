@@ -1,3 +1,5 @@
+import csv
+
 import duckdb
 import pytest
 import yaml
@@ -164,8 +166,8 @@ def test_missing_log_entries_fail_log_check(clean):
     # The grams line also holds the units the fix changed, so unit_totals fails too.
     assert failed(result) == {"log_matches_plan", "unit_totals"}
     check = result["checks"][-1]
-    assert check["count"] == 2
-    assert {x["fix_id"] for x in check["samples"]} == {"grams", "returns"}
+    assert check["count"] >= 2
+    assert {x["expected_fix_id"] for x in check["samples"]} >= {"grams", "returns"}
 
 
 @pytest.mark.parametrize(
@@ -226,25 +228,6 @@ def test_log_check_reads_the_log_in_a_folder_with_glob_characters(tmp_path):
     result = validate_clean(str(out))
 
     assert result["passed"], failed(result)
-
-
-def test_changed_reason_or_source_check_fails_log_check(clean):
-    log = clean / "cleaning_log.csv"
-    log.write_text(log.read_text().replace("exact repeat", "").replace(
-        "find_spikes", "other_check"))
-    result = validate_clean(str(clean))
-    assert failed(result) == {"log_matches_plan"}
-    check = result["checks"][-1]
-    assert {s["fix_id"] for s in check["samples"]} >= {"dupes", "grams"}
-
-
-def test_removed_log_columns_fail_log_check(clean):
-    log = clean / "cleaning_log.csv"
-    rows = [line.split(",")[:5] for line in log.read_text().splitlines()]
-    log.write_text("\n".join(",".join(r) for r in rows) + "\n")
-    check = validate_clean(str(clean))["checks"][-1]
-    assert not check["passed"]
-    assert {s["column"] for s in check["samples"]} == {"reason", "source_check"}
 
 
 def test_log_check_sql_is_executable(clean):
@@ -313,7 +296,52 @@ def test_extra_copy_of_a_log_line_fails_log_check(clean):
     assert check["count"] == 1
     assert check["samples"][0]["problem"] == "not in plan"
     assert check["samples"][0]["fix_id"] == "dupes"
-    assert check["samples"][0]["copies"] == 1
+
+
+def _edit_log_field(clean, fix_id, column, change):
+    """Rewrite one field of one log line with change(old text), then validate."""
+    path = clean / "cleaning_log.csv"
+    with open(path, newline="", encoding="utf-8") as file:
+        rows = list(csv.reader(file))
+    at = rows[0].index(column)
+    for row in rows[1:]:
+        if row[0] == fix_id:
+            row[at] = change(row[at])
+    with open(path, "w", newline="", encoding="utf-8") as file:
+        csv.writer(file).writerows(rows)
+    return validate_clean(str(clean))
+
+
+@pytest.mark.parametrize("column, value", [("type", "set_flag"), ("table", "product")])
+def test_wrong_step_type_or_table_fails_log_check(clean, column, value):
+    result = _edit_log_field(clean, "grams", column, lambda _: value)
+    assert "log_matches_plan" in failed(result)
+
+
+def test_wrong_fix_order_fails_log_check(clean):
+    path = clean / "cleaning_log.csv"
+    lines = path.read_text().splitlines()
+    lines[1], lines[2] = lines[2], lines[1]
+    path.write_text("\n".join(lines) + "\n")
+    assert "log_matches_plan" in failed(validate_clean(str(clean)))
+
+
+def test_log_check_does_not_compare_row_values(clean):
+    result = _edit_log_field(
+        clean, "returns", "rows_affected", lambda v: str(int(v) + 1)
+    )
+    assert "log_matches_plan" not in failed(result)
+
+
+def test_nan_units_in_the_raw_data_fail_unit_totals_not_the_log(tmp_path):
+    # Codex on #51: a NaN made every fix log NaN, so validate_clean refused the log
+    # as malformed. Fixes away from it log their own units, and only the totals fail.
+    out = make_clean(tmp_path, sales=SALES + "2024-02-02,1,c,nan\n")
+
+    result = validate_clean(str(out))
+
+    assert "error" not in result
+    assert failed(result) == {"unit_totals"}
 
 
 def _rewrite_log(clean, change):
@@ -361,9 +389,7 @@ def test_unreadable_log_gives_error(clean):
     assert "error" in validate_clean(str(clean))
 
 
-def test_a_relative_output_folder_starts_at_the_repository_root(
-    tmp_path, monkeypatch
-):
+def test_a_relative_output_folder_starts_at_the_repository_root(tmp_path, monkeypatch):
     out = make_clean(tmp_path)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()

@@ -124,6 +124,73 @@ def test_small_unit_changes_add_up_in_the_log(tmp_path):
     assert total == pytest.approx(0.9999988 - 1, abs=1e-9)
 
 
+# Fixes that only move units between columns, mark rows, change keys or dates, or
+# add zero rows. Their extra keys, for the toy body below.
+UNIT_PRESERVING = {
+    "recode_key": {"column": "store_id", "mapping": {"1": "9"}},
+    "split_returns": {},
+    "set_flag": {"flag": "stockout_suspect"},
+    "fill_missing_days": {},
+    "fix_date_format": {},
+}
+# Fractional and negative units, and a NaN that makes the table's total NaN.
+NAN_BODY = (
+    "2024-01-01,1,a,0.1,false\n2024-01-03,1,a,0.2,false\n"
+    "2024-01-02,2,b,-0.3,false\n2024-01-04,2,c,nan,false\n"
+)
+
+
+@pytest.mark.parametrize("fix_type", UNIT_PRESERVING)
+def test_a_fix_that_cannot_change_units_logs_zero(tmp_path, fix_type):
+    # Not a difference of two table totals, which would be float noise here, or NaN.
+    _, _, log = run(tmp_path, NAN_BODY, [fix(fix_type, **UNIT_PRESERVING[fix_type])])
+
+    assert int(log[0]["rows_affected"]) > 0
+    assert (log[0]["units_removed"], log[0]["units_changed"]) == ("0.0", "0.0")
+
+
+def apply_error(tmp_path, body, fixes):
+    """Apply a sales-only plan that must fail; return its error."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "s.csv").write_text(HEADER + body)
+    path = tmp_path / "plan.yaml"
+    path.write_text(yaml.safe_dump({**SALES, "raw_dir": str(raw), "fixes": fixes}))
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    result = apply_plan_in(str(path), str(runs / "o"), runs)
+    assert not (runs / "o").exists()
+    return result["error"]
+
+
+@pytest.mark.parametrize(
+    "fix_type, extra",
+    [
+        ("drop_rows", {"where": "sku_id = 'c'"}),
+        ("drop_duplicates", {}),
+        ("scale_value", {"column": "units_sold", "factor": 2, "where": "sku_id = 'c'"}),
+    ],
+)  # fmt: skip
+def test_a_fix_that_removes_or_scales_nan_units_stops_the_run(
+    tmp_path, fix_type, extra
+):
+    # The units it would remove or change are not a number, so they cannot be logged
+    # and the output would never reconcile: nothing is written.
+    body = NAN_BODY + "2024-01-04,2,c,inf,false\n"
+
+    error = apply_error(tmp_path, body, [fix(fix_type, **extra)])
+
+    assert f"fixes f-{fix_type}" in error
+    assert "NaN or infinite" in error
+
+
+def test_a_fix_beside_nan_units_logs_its_own_units_exactly(tmp_path):
+    _, _, log = run(tmp_path, NAN_BODY, [fix("drop_rows", where="sku_id = 'a'")])
+
+    # 0.1 + 0.2 summed exactly, not the float 0.30000000000000004.
+    assert (log[0]["units_removed"], log[0]["units_changed"]) == ("0.3", "0.0")
+
+
 def test_set_flag_cannot_set_is_filled_zero(tmp_path):
     raw = tmp_path / "raw"
     raw.mkdir()
@@ -240,6 +307,7 @@ def test_drop_rows_and_log_columns(tmp_path):
     assert len(sales) == 1
     assert log[0] == {
         "fix_id": "f-drop_rows", "type": "drop_rows", "rows_affected": "2",
+        "table": "sales_daily",
         "units_removed": "18.0", "units_changed": "0.0",
         "reason": "because", "source_check": "chk",
     }  # fmt: skip
