@@ -57,4 +57,4 @@ Codex reviews each pull request against this list. The linked issue (from "Close
 - **Safety**: no data files, no secrets or tokens, and nothing that writes into the raw data folder.
 - **Clarity**: names, structure and comments a reader can follow. Style that ruff accepts is never a finding.
 
-Report a bug, a failed check or a broken rule as a P1, so it is flagged. Keep anything else to at most three suggestions. Be specific: name the file and line, the problem, and the fix.
+Report as a P1 a failed check, a broken project rule, or a bug that would break a normal run. Security, data loss, and writes to raw data are blocking even when uncommon. Report other rare edge cases as optional suggestions rather than blocking the pull request; the owner can collect them in a follow-up issue. Keep optional suggestions to at most three. Be specific: name the file and line, the problem, and the fix.
