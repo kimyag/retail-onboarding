@@ -59,15 +59,19 @@ def clean(tmp_path):
     return make_clean(tmp_path)
 
 
-def make_clean(tmp_path, plan=PLAN):
-    """Apply plan to the toy raw data under tmp_path; return the output folder."""
+SALES = (
+    "day,shop,item,units\n"
+    "2024-02-01,1,a,5\n2024-02-01,1,a,5\n2024-02-02,1,a,-2\n"
+    "2024-02-01,2,b,3000\n"
+)
+
+
+def make_clean(tmp_path, plan=PLAN, sales=SALES, run="r1"):
+    """Apply plan to the toy raw data under tmp_path; return the output folder,
+    runs/<run>."""
     raw = tmp_path / "raw"
     raw.mkdir()
-    (raw / "s.csv").write_text(
-        "day,shop,item,units\n"
-        "2024-02-01,1,a,5\n2024-02-01,1,a,5\n2024-02-02,1,a,-2\n"
-        "2024-02-01,2,b,3000\n"
-    )
+    (raw / "s.csv").write_text(sales)
     (raw / "i.csv").write_text("item\na\nb\n")
     (raw / "h.csv").write_text("shop\n1\n2\n")
     (raw / "d.csv").write_text("day\n2024-02-01\n2024-02-02\n")
@@ -76,7 +80,7 @@ def make_clean(tmp_path, plan=PLAN):
     path.write_text(yaml.safe_dump(plan))
     runs = tmp_path / "runs"
     runs.mkdir()
-    out = runs / "r1"
+    out = runs / run
     assert "error" not in apply_plan_in(str(path), str(out), runs)
     return out
 
@@ -182,6 +186,41 @@ def test_a_fix_that_affects_no_rows_passes(tmp_path, extra):
     }
     out = make_clean(tmp_path, {**PLAN, "fixes": PLAN["fixes"] + [nothing]})
     assert f"nothing,{extra['type']},0," in (out / "cleaning_log.csv").read_text()
+
+    result = validate_clean(str(out))
+
+    assert result["passed"], failed(result)
+
+
+@pytest.mark.parametrize(
+    "row, check",
+    [
+        (",1,a,1", "date_in_calendar"),
+        ("2024-02-02,,a,1", "store_in_store"),
+        ("2024-02-02,1,,1", "sku_in_product"),
+    ],
+    ids=["blank-date", "blank-store", "blank-sku"],
+)
+def test_a_sale_with_a_blank_key_fails_its_parent_check(tmp_path, row, check):
+    out = make_clean(tmp_path, sales=SALES + row + "\n")
+
+    result = validate_clean(str(out))
+
+    # The sale cannot join to its parent table; nothing else is wrong with it.
+    assert failed(result) == {check}
+    [found] = next(c for c in result["checks"] if c["name"] == check)["samples"]
+    assert list(found.values()) == [None, 1]
+
+
+def test_log_check_reads_the_log_in_a_folder_with_glob_characters(tmp_path):
+    # DuckDB reads `client[1]` as a pattern that matches `client1`. The decoy log
+    # there would make the log check fail if the path were not escaped.
+    out = make_clean(tmp_path, run="client[1]/r1")
+    decoy = tmp_path / "runs" / "client1" / "r1"
+    decoy.mkdir(parents=True)
+    (decoy / "cleaning_log.csv").write_text(
+        "fix_id,type,rows_affected,reason,source_check\nother,drop_rows,9,x,y\n"
+    )
 
     result = validate_clean(str(out))
 

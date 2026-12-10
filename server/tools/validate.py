@@ -62,10 +62,11 @@ def _unique_keys(connection, out: Path) -> dict:
 
 
 def _parent_check(connection, out: Path, name, column, parent, parent_column) -> dict:
+    # A sale with an empty key cannot join to its parent, so it is a finding too.
     sql = (
         f"SELECT DISTINCT s.{column} AS {column}, count(*) OVER "
         f"(PARTITION BY s.{column}) AS rows FROM {_parquet(out, 'sales_daily')} s "
-        f"WHERE s.{column} IS NOT NULL AND s.{column} NOT IN "
+        f"WHERE s.{column} IS NULL OR s.{column} NOT IN "
         f"(SELECT {parent_column} FROM {_parquet(out, parent)} "
         f"WHERE {parent_column} IS NOT NULL)"
     )
@@ -124,7 +125,8 @@ def _log_sql(replayed: list[dict], path: Path) -> str:
     values = f"VALUES {rows}" if rows else f"SELECT {nulls} WHERE false"
     return (
         f"WITH replayed AS ({_NORMAL} FROM ({values}) AS r({names})), "
-        f"recorded AS ({_NORMAL} FROM read_csv({_literal(str(path))}, "
+        f"recorded AS ({_NORMAL} FROM read_csv("
+        f"{_literal(str(path).translate(_GLOB_ESCAPES))}, "
         f"all_varchar = true)) "
         f"SELECT 'missing from log' AS problem, * FROM "
         f"(SELECT * FROM replayed EXCEPT SELECT * FROM recorded) "
