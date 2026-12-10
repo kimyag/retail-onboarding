@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from server.db import connect_raw
 
@@ -46,3 +47,25 @@ def test_filename_with_glob_characters_reads_only_that_file(tmp_path: Path):
 def test_empty_folder_has_no_views(tmp_path: Path):
     with connect_raw(tmp_path) as connection:
         assert connection.execute("SHOW TABLES").fetchall() == []
+
+
+def test_csv_and_parquet_with_same_name_raise(tmp_path: Path):
+    (tmp_path / "sales.csv").write_text("sku,units\n1,2\n", encoding="utf-8")
+    pq.write_table(pa.table({"sku": [7], "units": [8]}), tmp_path / "sales.parquet")
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+
+    with pytest.raises(ValueError, match=r"sales\.csv.*sales\.parquet.*'sales'"):
+        connect_raw(tmp_path)
+
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+def test_names_differing_only_in_case_raise(tmp_path: Path):
+    (tmp_path / "Sales.csv").write_text("sku,units\n1,2\n", encoding="utf-8")
+    pq.write_table(pa.table({"sku": [7], "units": [8]}), tmp_path / "sales.parquet")
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+
+    with pytest.raises(ValueError, match=r"Sales\.csv.*sales\.parquet.*'sales'"):
+        connect_raw(tmp_path)
+
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
