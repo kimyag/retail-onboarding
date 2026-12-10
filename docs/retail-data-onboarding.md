@@ -214,11 +214,12 @@ retail-onboarding/
   .github/
     ISSUE_TEMPLATE/task.md   # the Task issue template
     scripts/
-      agentloop.py           # the loop's steps: detect, plan-fix, finish, publish-pr, push-fix
+      agentloop.py           # the loop's steps: detect, plan-fix, finish, publish-pr, push-fix, queue
     workflows/
       claude-implement.yml   # implement-ready label: Claude implements, a second job opens the PR
       review-detect.yml      # each submitted review: notices Codex findings, no secrets
       claude-fix.yml         # from main: Claude fixes Codex's findings in rounds 1 and 2 if AUTO_FIX is "true"
+      queue.yml              # after each merge: implement-ready on the next ready issue if AUTO_QUEUE is "true"
       ci.yml                 # ruff and pytest
   data/
     raw/favorita_sample/  raw/m5_sample/
@@ -255,14 +256,14 @@ Claude writes the code, Codex reviews it, and the project owner makes the final 
 
 Claude runs through the Claude Code GitHub Action, on the owner's Claude subscription. Codex reviews through its GitHub integration, on the owner's ChatGPT plan. There is no OpenAI API key.
 
-The build loop runs from issue to merge. The owner adds implement-ready to an issue, Claude writes the change, the workflow opens a PR, CI runs the tests, and Codex reviews the PR. When Codex finds nothing and CI passes, the owner merges.
+The build loop runs from issue to merge. The queue adds implement-ready to the next ready issue, Claude writes the change, the workflow opens a PR, CI runs the tests, and Codex reviews the PR. When Codex finds nothing and CI passes, the owner merges.
 
 When Codex reports findings, Claude fixes them if the repository variable AUTO_FIX is "true"; otherwise the owner fixes them. After two rounds of fixes, a third review with findings stops the loop and the owner steps in.
 
 ### Steps
 
 1. Define the docs: docs/retail-data-onboarding.md, docs/data-model.md and docs/tools.md. They are the source of truth for every issue and review.
-2. Open the issues: one issue per build step, from the Task issue template. The owner reads each issue and adds the label implement-ready. The label starts the automation.
+2. Open the issues: one issue per build step, from the Task issue template, with a "Depends on" line of issue numbers or "None". The owner reads each issue. After each merge, queue.yml adds the label implement-ready to the first open issue, opened by the owner or a collaborator, whose dependencies are all closed, in milestone order, when no other issue is in progress and the repository variable AUTO_QUEUE is "true". It skips issues labeled needs-human or manual. The owner can also add the label by hand. The label starts the automation.
 3. Claude implements: claude-implement.yml checks out main and runs the Claude Code GitHub Action (anthropics/claude-code-action). Claude reads the issue as data, follows AGENTS.md, writes the change and its tests, runs ruff and pytest, deletes its scratch files, and commits. It can only read, edit and delete files and run uv and a few git commands, and its job cannot push. The workflow then drops everything Claude did not commit and lists those files in the PR, runs uv lock, ruff and pytest itself, refuses any change under .github/ or to AGENTS.md and CLAUDE.md, and saves the commits as a patch.
 4. The PR opens: a second job applies the patch, pushes the branch claude/issue-<n>-<short-title> and opens a PR that closes the issue, with the check results in its body. It comments "@codex review" and removes implement-ready. It does all of this with AGENT_PAT, from the owner's account, and never runs code from the repository.
 5. CI runs: ci.yml runs ruff and pytest on every PR and on every push to main.

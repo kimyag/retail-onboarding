@@ -152,6 +152,7 @@ jobs:
     permissions:
       issues: write
     steps:
+      # needs-human keeps the queue from starting the issue again at the next merge.
       - name: Tell the issue
         env:
           GH_TOKEN: ${{ github.token }}
@@ -160,5 +161,5 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           gh issue comment "$ISSUE_NUMBER" --repo "$REPO" \
-            --body "The Claude implement run did not finish or changed nothing. See the run: $RUN_URL. To retry, close any pull request it opened, delete its claude/ branch if one was pushed, and add implement-ready again."
-          gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --remove-label implement-ready
+            --body "The Claude implement run did not finish or changed nothing. See the run: $RUN_URL. The issue is labeled needs-human, so the queue skips it. To retry, close any pull request it opened, delete its claude/ branch if one was pushed, remove needs-human, and add implement-ready again."
+          gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --remove-label implement-ready --add-label needs-human

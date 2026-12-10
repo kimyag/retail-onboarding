@@ -20,15 +20,15 @@ Every issue carries one label from each of the first three groups. The fourth gr
 - **Area**: the part of the project the issue touches. `area:repo`, `area:data`, `area:server`, `area:cleaning`, `area:skill`, `area:eval`, `area:docs`, `area:automation`.
 - **Type**: the kind of change. `type:feature`, `type:fix`, `type:docs`.
 - **Size**: how much work it is. `size:S`, `size:M`, `size:L`. `size:L` means the issue is too big for one pull request: split it before it starts.
-- **Status**: `implement-ready` starts Claude on the issue. `needs-human` means the fix loop stopped and a person decides what happens next.
+- **Status**: `implement-ready` starts Claude on the issue. `needs-human` means a person decides what happens next: on a pull request, the fix loop stopped; on an issue, its implement run failed. `manual` keeps the queue from ever starting the issue.
 
-Only `implement-ready` starts the automation. Milestones and the other labels are for planning and filtering and never trigger a run. Add `implement-ready` to one issue at a time, after the previous pull request is merged.
+Only `implement-ready` starts the automation. After each merge, the queue (see "The queue") adds it to the next ready issue, and the owner can also add it by hand. Milestones set the queue's order; they and the other labels never trigger a run. One issue is in progress at a time.
 
 ## How the loop works
 
-1. **Start.** The owner adds the label `implement-ready` to an issue. That starts `claude-implement.yml`.
+1. **Start.** The queue or the owner adds the label `implement-ready` to an issue. That starts `claude-implement.yml`.
 2. **Implement.** The job `implement` checks out main and runs uv sync. Claude then reads the issue from a file, `_task/issue.md`, written from environment variables, and treats it as data. Claude follows AGENTS.md, writes the change and its tests, runs ruff and pytest, deletes its scratch files, and commits the files that belong to the change. Its tools are Read, Glob, Grep, Edit and Write, plus Bash only for `uv sync`, `uv lock`, `uv add`, `uv remove`, `uv run ruff`, `uv run pytest`, `rm`, and `git status`, `git diff`, `git add` and `git commit`. The job has a read-only token, so it cannot push. After Claude, the workflow itself drops everything Claude did not commit (uncommitted changes and untracked files; ignored files such as `_task/` stay), so only Claude's own commits are published. It then runs `uv lock` and commits `uv.lock` if that changed it, runs ruff and pytest, refuses any change to the protected paths (see below), and saves the commits as a patch.
-3. **Publish.** The job `publish` applies the patch to the same commit of main and checks the paths again. It then pushes the branch `claude/issue-<n>-<short-title>`, opens a pull request with "Closes #n", the check results, Claude's summary and, if the workflow dropped any files, their names under "Dropped files", and comments "@codex review". It also removes `implement-ready`. All of this uses `AGENT_PAT`, so it comes from the owner's account: CI starts, and Codex reviews. If any of it fails, the issue gets a comment with a link to the run.
+3. **Publish.** The job `publish` applies the patch to the same commit of main and checks the paths again. It then pushes the branch `claude/issue-<n>-<short-title>`, opens a pull request with "Closes #n", the check results, Claude's summary and, if the workflow dropped any files, their names under "Dropped files", and comments "@codex review". It also removes `implement-ready`. All of this uses `AGENT_PAT`, so it comes from the owner's account: CI starts, and Codex reviews. If any of it fails, or Claude changed nothing, the issue gets a comment with a link to the run and the label `needs-human`, so the queue does not start it again.
 4. **Review.** Codex reviews the pull request against the "Review guidelines" in AGENTS.md. If it finds nothing, it says so in a comment. If it finds problems, it submits a review with inline findings.
 5. **Fix.** A Codex review with inline findings starts two workflows:
    - `review-detect.yml` runs on every submitted review, with no secrets and a read-only token. If the reviewer is `chatgpt-codex-connector[bot]` and the review has inline findings, it saves the PR number, the review id and the reviewed commit as an artifact.
@@ -58,6 +58,17 @@ Other rules of the loop:
 - Issue titles and bodies, review text and Claude's summary reach the scripts only through the GitHub API, environment variables or files, never written into a workflow command. Claude's summary loses its @mentions and closing keywords before it goes into a pull request.
 - If Claude cannot finish a fix, the pull request gets a comment and the label `needs-human`.
 
+## The queue
+
+`queue.yml` starts the next issue by itself, so the issues are worked through one after another without anyone adding labels.
+
+- It runs on every push to main (a merged pull request is one) and whenever an issue is closed, and only when the repository variable `AUTO_QUEUE` is `true`. It can also be started by hand with `gh workflow run queue.yml`.
+- It starts nothing while any issue has `implement-ready` or any `claude/` pull request is open, so one issue is in progress at a time.
+- Otherwise it looks at the open issues opened by the owner, a member or a collaborator, without `implement-ready`, `needs-human` or `manual`, and keeps those whose "Depends on" issues are all closed. The repository is public, so anyone can open an issue; the queue never starts one opened by someone without access, and the owner decides about those. It adds `implement-ready` to the first of them by milestone (milestone number order, issues without a milestone last), then by issue number.
+- It reads one line per issue: the only line under the "Depends on" heading of the Task template, or a line "Depends on: ...". The line must be "None" or issue numbers only, such as "#5, #16". An issue whose line is missing, says anything else, or names an issue that does not exist is skipped, with a warning in the run log. The log lists every issue it looked at and why it was or was not started.
+- It adds the label with `AGENT_PAT`, from the `agents` environment, because a label added with the workflow's own token would not start `claude-implement.yml`. Like the publish jobs, it runs only the loop script from main. It runs on push and issue events rather than on the pull request event, because a pull request event runs on the pull request's merge ref, which the environment refuses.
+- A merge that closes an issue sends both a push and an issue event. Queue runs go one at a time, so the second run sees the label the first one added.
+
 ## Why the secrets live in an environment
 
 Repository secrets are handed to every workflow run, including runs for pull request branches. A pull request can change a workflow file, and for a branch in this repository that changed workflow runs with the repository's secrets. So any branch Claude pushes could, in principle, read `CLAUDE_CODE_OAUTH_TOKEN` and `AGENT_PAT`.
@@ -73,9 +84,10 @@ The jobs are split by what they may do. The jobs that run Claude hold the Claude
 | `.github/workflows/claude-implement.yml` | Claude implements an issue labeled `implement-ready`; a second job opens the pull request |
 | `.github/workflows/review-detect.yml` | Notices a Codex review with inline findings and saves pointers to it |
 | `.github/workflows/claude-fix.yml` | Checks the review, counts the round, has Claude fix the findings, pushes the fix and asks Codex to review again |
+| `.github/workflows/queue.yml` | Starts the next ready issue after each merge, when nothing else is in progress |
 | `.github/workflows/ci.yml` | Runs ruff and pytest |
-| `.github/scripts/agentloop.py` | The steps of the loop: detect, plan-fix, finish, publish-pr and push-fix |
-| `tests/test_agentloop.py` | Tests the loop's decisions against a fake `gh`: findings or none, round counting, findings and reviews past the first page of 100, a moved head, forged pointers, which pull requests are skipped, and the protected paths |
+| `.github/scripts/agentloop.py` | The steps of the loop: detect, plan-fix, finish, publish-pr, push-fix and queue |
+| `tests/test_agentloop.py` | Tests the loop's decisions against a fake `gh`: findings or none, round counting, findings and reviews past the first page of 100, a moved head, forged pointers, which pull requests are skipped, and the protected paths. Also the queue: its order, dependencies, skipped labels, unreadable "Depends on" lines, an open `claude/` pull request, and issues past the first page |
 | `tests/test_agentloop_publish.py` | Runs `finish`, `publish-pr` and `push-fix` in temporary git repositories, with a bare repository standing in for GitHub: the patch round trip, dropped leftover files and how they are listed, refused protected paths (edit, add, delete, rename), an existing branch, and a moved head or branch before a push |
 | `tests/conftest.py` | The fake `gh` (pages of 100 items) and fake `uv` the tests above use |
 | `.github/ISSUE_TEMPLATE/task.md` | The Task issue template |
@@ -84,33 +96,38 @@ The jobs are split by what they may do. The jobs that run Claude hold the Claude
 
 ## One-time setup
 
-Do these once, in this order. The automation needs two secrets and nothing else, `CLAUDE_CODE_OAUTH_TOKEN` and `AGENT_PAT`, and both go in the `agents` environment. It also reads one repository variable, `AUTO_FIX`, which is not a secret.
+Do these once, in this order. The automation needs two secrets and nothing else, `CLAUDE_CODE_OAUTH_TOKEN` and `AGENT_PAT`, and both go in the `agents` environment. It also reads two repository variables, `AUTO_FIX` and `AUTO_QUEUE`, which are not secrets.
 
 1. **Connect Codex to GitHub.** In Codex on chatgpt.com, connect your GitHub account and give Codex access to this repository. Then turn on code review for the repository in the Codex settings. Codex reviews when someone comments "@codex review" on a pull request. On this repository, reviews have worked without a Codex environment.
 2. **Create the environment.** Create the GitHub environment `agents` (Settings, Environments). Set its deployment branches to selected branches, with main as the only one.
 3. **Create the Claude token.** On your own computer, with Claude Code installed and signed in to your Claude subscription, run `claude setup-token`. Store exactly that token as the environment secret: `gh secret set CLAUDE_CODE_OAUTH_TOKEN --env agents`. Paste it without spaces or line breaks.
-4. **Create AGENT_PAT.** In your GitHub settings, create a fine-grained personal access token for this repository only, with read and write access to Contents, Issues and Pull requests, and nothing else. Store it with `gh secret set AGENT_PAT --env agents`. It pushes Claude's branches, opens the pull requests, removes `implement-ready`, and posts the "@codex review" comments.
+4. **Create AGENT_PAT.** In your GitHub settings, create a fine-grained personal access token for this repository only, with read and write access to Contents, Issues and Pull requests, and nothing else. Store it with `gh secret set AGENT_PAT --env agents`. It pushes Claude's branches, opens the pull requests, adds and removes `implement-ready`, and posts the "@codex review" comments.
 5. **Remove repository-level copies.** `gh secret list` must not show either secret. Delete any copy with `gh secret delete <name>`.
-6. **Check the labels.** The labels `implement-ready` and `needs-human` must exist.
+6. **Check the labels.** The labels `implement-ready`, `needs-human` and `manual` must exist. Create the last one with `gh label create manual --description "Never start this issue automatically"`.
 7. **Protect main.** Add a branch rule for main that requires the CI check `test` to pass before a merge.
 8. **Check the Codex bot.** A Codex review starts `claude-fix.yml`, and the Claude action refuses runs started by a bot unless the bot is listed in `allowed_bots`. The fix job lists `chatgpt-codex-connector[bot]`, the account Codex uses on GitHub.
 9. **Set the fix switch.** Create the repository variable with `gh variable set AUTO_FIX --body true`. Set it to `false` to stop Claude from fixing reviews on its own.
 10. **Keep the default token read-only.** In Settings, Actions, General, under Workflow permissions, choose read-only access and turn off "Allow GitHub Actions to create and approve pull requests". The loop needs neither: each job asks for the permissions it needs, and `AGENT_PAT` opens the pull requests.
 11. **Delete merged branches.** In Settings, General, under Pull Requests, turn on "Automatically delete head branches", or run `gh api --method PATCH repos/<owner>/<repo> -F delete_branch_on_merge=true`. GitHub then deletes each `claude/` branch when its pull request is merged.
+12. **Set the queue switch.** Create the repository variable with `gh variable set AUTO_QUEUE --body true`. Set it to `false` to start every issue by hand instead.
 
 ## Day-to-day use
 
-- Add `implement-ready` only when the issue is final: Claude starts as soon as the label appears. A label that is already on an issue starts nothing; take it off and put it back on.
+- An issue must be final before the issues it depends on are closed: the queue starts it at the next merge after that. Keep its "Depends on" line to issue numbers, or "None".
+- Add `manual` to an issue that must never start by itself, for example one that has to change `.github/`, which the workflow refuses anyway.
+- To start an issue by hand, add `implement-ready` yourself. A label that is already on an issue starts nothing; take it off and put it back on.
+- To pause the queue, run `gh variable set AUTO_QUEUE --body false`. To resume, set it back to `true` and run `gh workflow run queue.yml`; changing the variable does not start a run by itself.
 - Read Codex's review next to the code before you merge. Codex flags only serious problems (P0 and P1) on GitHub.
 - To stop or start the automatic fixes, run `gh variable set AUTO_FIX --body false` (or `true`). The switch is read when a review arrives.
 - A pull request labeled `needs-human` is yours: fix it and merge it by hand, or close it and start the issue again.
 - If a pull request lists "Dropped files", check that none of them belonged to the change. A file Claude forgot to commit is not in the pull request.
-- To redo an issue, close its pull request and delete its `claude/` branch, then add `implement-ready` again. The publish job refuses to reuse a branch that exists.
+- To redo an issue, close its pull request, delete its `claude/` branch, and remove `needs-human` from the issue if it has it. Then add `implement-ready`, or let the queue start it at the next merge. The publish job refuses to reuse a branch that exists.
+- A pull request you close without merging leaves its issue open, so the queue starts that issue again at the next merge. Add `manual` or close the issue if you do not want that.
 - Claude runs count against the Claude subscription, reviews against the ChatGPT plan, and every job uses GitHub Actions minutes.
 
 ## What cleans up after itself
 
-- **Labels.** The publish job removes `implement-ready` when it opens the pull request. If a run fails or changes nothing, the report job removes it and comments on the issue. `needs-human` stays until you remove it.
+- **Labels.** The publish job removes `implement-ready` when it opens the pull request. If a run fails or changes nothing, the report job removes it, adds `needs-human` and comments on the issue. Nothing new starts until the next merge, closed issue or `gh workflow run queue.yml`. `needs-human` stays until you remove it.
 - **Issues and branches.** Merging a pull request closes its issue ("Closes #n") and deletes its `claude/` branch (setup step 11).
 - **Runner files.** Every job runs on a fresh GitHub runner, which is thrown away with the checkout, the task files and Claude's working files when the job ends.
 - **Artifacts and logs.** The patch and review-pointer artifacts expire after 7 days. Run logs follow the repository's retention setting, 90 days by default.

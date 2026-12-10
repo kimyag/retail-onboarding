@@ -27,4 +27,4 @@ labels: []
 
 ## Depends on
 
-<!-- Issue numbers, for example #4, or "None". -->
+<!-- One line with only issue numbers, for example "#4, #16", or "None". The queue reads it and skips the issue if it says anything else. -->
