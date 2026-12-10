@@ -15,6 +15,8 @@ WORKFLOWS = SCRIPT.parents[1] / "workflows"
 WORKFLOW_TOKEN = "workflow-token"
 LIMIT_TEXT = "You've hit your limit · resets 5pm (UTC)"
 RESETS = datetime(2026, 12, 10, 17, 0, tzinfo=timezone.utc)
+# Run ids are already eleven digits, longer than an issue number may be.
+RUN_ID = "48456264489"
 
 
 def writes(calls):
@@ -141,12 +143,12 @@ def test_limit_falls_back_to_the_log_in_runner_temp(fakes):
 # report
 
 
-def report(fakes, kind, limited="false", note=""):
+def report(fakes, kind, limited="false", note="", run_id=RUN_ID):
     env = {
         "GH_TOKEN": WORKFLOW_TOKEN,
         "KIND": kind,
         "NUMBER": "7",
-        "RUN_ID": "123",
+        "RUN_ID": run_id,
         "LIMITED": limited,
         "LIMIT_NOTE": note,
     }
@@ -171,8 +173,8 @@ def test_report_at_the_limit_on_an_issue_leaves_the_labels(fakes):
     assert "nothing was published" in body
     assert note in body
     assert "keeps `implement-ready`" in body
-    assert "`gh run rerun 123`" in body
-    assert f"https://github.com/{REPO}/actions/runs/123" in body
+    assert f"`gh run rerun {RUN_ID}`" in body
+    assert f"https://github.com/{REPO}/actions/runs/{RUN_ID}" in body
     assert "needs-human" not in body
 
 
@@ -184,7 +186,7 @@ def test_report_at_the_limit_on_a_pull_request_uses_no_round(fakes):
     body = comment_body(call)
     assert "Claude could not fix the latest Codex review" in body
     assert "This does not use up a fix round." in body
-    assert "`gh run rerun 123`" in body
+    assert f"`gh run rerun {RUN_ID}`" in body
 
 
 def test_report_cleans_the_note(fakes):
@@ -223,9 +225,29 @@ def test_report_on_another_failure_of_a_fix_run(fakes):
     note, label = writes(calls)
     assert comment_body(note) == (
         "body=Claude could not fix the latest Codex review, so nothing was pushed."
-        f" See the run: https://github.com/{REPO}/actions/runs/123"
+        f" See the run: https://github.com/{REPO}/actions/runs/{RUN_ID}"
     )
     assert label["args"][-1] == "labels[]=needs-human"
+
+
+@pytest.mark.parametrize("kind", ["implement", "fix"])
+@pytest.mark.parametrize("limited", ["true", "false"])
+def test_report_accepts_an_eleven_digit_run_id(fakes, kind, limited):
+    # Codex on #49: a run id limited to ten digits made every report exit unposted.
+    code, _, calls, text = report(fakes, kind, limited, run_id="12345678901")
+
+    assert code == 0, text
+    assert f"https://github.com/{REPO}/actions/runs/12345678901" in comment_body(
+        writes(calls)[0]
+    )
+
+
+@pytest.mark.parametrize("run_id", ["", "12a", "1" * 21])
+def test_report_refuses_a_run_id_that_is_not_a_number(fakes, run_id):
+    code, _, calls, _ = report(fakes, "fix", run_id=run_id)
+
+    assert code != 0
+    assert writes(calls) == []
 
 
 def test_report_refuses_an_unknown_kind(fakes):

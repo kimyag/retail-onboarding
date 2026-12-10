@@ -46,6 +46,8 @@ DROPPED_INTRO = (
 RULE_FILES = {"agents.md", "agents.override.md", "claude.md", "claude.local.md"}
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 NUMBER_RE = re.compile(r"^[0-9]{1,10}$")
+# Workflow run ids are already eleven digits, such as 48456264489.
+RUN_ID_RE = re.compile(r"^[0-9]{1,20}$")
 BRANCH_RE = re.compile(r"^claude/[A-Za-z0-9._/-]{1,200}$")
 MENTION_RE = re.compile(r"@(?=[A-Za-z0-9-])")
 # The queue never starts an issue with one of these labels.
@@ -1186,7 +1188,7 @@ def cmd_report():
     if kind not in ("implement", "fix"):
         fail(f"KIND must be implement or fix, not {kind!r}.")
     number = require(NUMBER_RE, env("NUMBER"), "The issue or pull request number")
-    run_id = require(NUMBER_RE, env("RUN_ID"), "The run id")
+    run_id = require(RUN_ID_RE, env("RUN_ID"), "The run id")
     run_url = f"https://github.com/{repo}/actions/runs/{run_id}"
 
     if env("LIMITED", "") == "true":
