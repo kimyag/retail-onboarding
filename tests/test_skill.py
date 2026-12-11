@@ -101,3 +101,5 @@ def test_readme_has_run_section():
     text = README.read_text(encoding="utf-8")
     assert "## Run an onboarding job" in text
     assert "RAW_DATA_DIR" in text
+    # .mcp.json sets its own RAW_DATA_DIR, so the README must say to change it.
+    assert ".mcp.json" in text.split("## Run an onboarding job")[1]
