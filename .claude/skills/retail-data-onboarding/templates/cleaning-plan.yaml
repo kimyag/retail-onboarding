@@ -1,0 +1,57 @@
+# Cleaning plan, version 1. Format: docs/cleaning-plan.md.
+# Replace every value in <angle brackets>. Remove the tables and fixes you do not need.
+version: 1
+dataset: <dataset name>
+raw_dir: <path of RAW_DATA_DIR>
+sources:                      # a name for each file a table uses, and its file name in raw_dir
+  sales: <sales file>.csv
+  items: <items file>.csv
+  stores: <stores file>.csv
+  holidays: <holidays file>.csv
+tables:
+  sales_daily:                # required. Key columns date, store_id, sku_id are required
+    source: sales
+    columns:
+      date: {from: <date column>, type: date, format: "%Y-%m-%d"}
+      store_id: {from: <store column>}
+      sku_id: {from: <item column>}
+      units_sold: {from: <quantity column>, type: double}
+      on_promo: {from: <promo column>, type: boolean}
+  product:
+    source: items
+    columns:
+      sku_id: {from: <item column>}
+      category: {from: <category column>}
+      subcategory: {from: <subcategory column>}
+      perishable: {from: <perishable column>, type: boolean}
+  store:
+    source: stores
+    columns:
+      store_id: {from: <store column>}
+      city: {from: <city column>}
+      region: {from: <region column>}
+      store_type: {from: <type column>}
+      cluster: {from: <cluster column>}
+  calendar:
+    source: holidays
+    columns:
+      date: {from: <date column>, type: date}
+      holiday_name: {from: <name column>}
+      event_name: {from: <event column>}
+# Fixes run in order on sales_daily. Every fix has an id, a reason and the check that found it.
+# `where` is a SQL condition on the sales_daily columns. Types: drop_duplicates, recode_key,
+# split_returns, set_flag, fill_missing_days, fix_date_format, scale_value, drop_rows.
+fixes:
+  - id: <fix-id-1>
+    type: split_returns
+    check: find_negative_sales
+    reason: <why this fix is right, in one sentence>
+  - id: <fix-id-2>
+    type: scale_value
+    column: units_sold
+    factor: 0.01
+    where: "store_id = '<store>' AND date = DATE '<yyyy-mm-dd>'"
+    check: find_spikes
+    reason: <why>
+options:
+  fill_missing_days_with_zero: false
