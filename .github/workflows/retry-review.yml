@@ -1,0 +1,45 @@
+# Asks Codex to review again when it answered a pull request from Claude with its usage limit message,
+# so the loop goes on after the limit resets without the owner. See docs/automation.md.
+name: Retry review
+
+on:
+  # Codex gives no reset time, so this looks every 30 minutes. The script waits 30 minutes after the
+  # first limit message and doubles the wait each time, up to 6 hours. Scheduled runs only start from main.
+  schedule:
+    - cron: "*/30 * * * *"
+  # To check again by hand, for example right after the limit reset.
+  workflow_dispatch:
+
+permissions: {}
+
+# Runs go one at a time.
+concurrency:
+  group: retry-review
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: ${{ vars.AUTO_FIX == 'true' || vars.AUTO_MERGE == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # AGENT_PAT lives in the agents environment, which only releases it to jobs on main.
+    environment: agents
+    permissions:
+      contents: read
+      # The workflow's own token labels and comments on a pull request it gives up on.
+      pull-requests: write
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The review request comes from the owner's account (AGENT_PAT), as every request does. The
+      # needs-human label and comment, when it gives up, use the workflow's own token, so GitHub
+      # notifies the owner. This job never checks out or runs pull request code.
+      - name: Ask Codex again after the usage limit
+        env:
+          GH_TOKEN: ${{ secrets.AGENT_PAT }}
+          BOT_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: python3 .github/scripts/agentloop.py retry-review

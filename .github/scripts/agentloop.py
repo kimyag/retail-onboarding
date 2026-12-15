@@ -12,6 +12,7 @@ See docs/automation.md.
   queue       queue.yml: add implement-ready to the next issue that is ready, after CI
               on main passed; pause when a phase is complete.
   merge       merge.yml: merge Claude's pull requests that Codex and every check passed.
+  retry-review  retry-review.yml: ask Codex again after it stopped at its usage limit.
 
 Inputs come from environment variables. Results go to $GITHUB_OUTPUT.
 """
@@ -1081,8 +1082,8 @@ def checks_passed(repo, head):
         raise Stop(f"The commit status is {status.get('state')}.")
 
 
-def merge_pull(repo, number):
-    """Merge one pull request if Codex and every check passed it; else raise Stop."""
+def open_claude_pull(repo, number):
+    """(pull request, head sha) of an open, ready, unheld Claude pull; else Stop."""
     pr = gh_json("api", f"repos/{repo}/pulls/{number}")
     if pr["state"] != "open":
         raise Stop("It is closed.")
@@ -1099,6 +1100,12 @@ def merge_pull(repo, number):
     hold = sorted(labels & MERGE_HOLD_LABELS)
     if hold:
         raise Stop(f"Labeled {', '.join(hold)}.")
+    return pr, head
+
+
+def merge_pull(repo, number):
+    """Merge one pull request if Codex and every check passed it; else raise Stop."""
+    pr, head = open_claude_pull(repo, number)
     codex_passed(repo, number, head)
     checks_passed(repo, head)
 
@@ -1162,6 +1169,112 @@ def cmd_merge():
             merge_pull(repo, pull["number"])
         except Stop as stop:
             print(f"#{pull['number']}: not merged. {stop}")
+
+
+# retry-review: Codex stopped at its usage limit
+
+CODEX_LIMIT_RE = re.compile(r"reached your Codex usage limits")
+CODEX_REQUEST_RE = re.compile(r"^\s*@codex review\s*$", re.I)
+RETRY_FIRST_WAIT = 1800  # seconds after the limit message; doubles each time
+RETRY_LAST_WAIT = 21600
+RETRY_GIVE_UP = 12  # limit messages on one commit before a person is asked
+GAVE_UP_MARKER = "<!-- retry-review: gave up on {} -->"
+
+
+def parse_time(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def current_time():
+    """NOW (an ISO time) is for tests."""
+    return parse_time(env("NOW")) if env("NOW") else datetime.now(timezone.utc)
+
+
+def retry_review(repo, number):
+    """Ask Codex again if it hit its usage limit on the head commit; else Stop."""
+    pr, head = open_claude_pull(repo, number)
+    try:
+        codex_passed(repo, number, head)
+    except Stop:
+        pass  # not passed, or findings: told apart below
+    else:
+        raise Stop("Codex has already passed it.")
+    if any(
+        r["user"]["login"] == CODEX_BOT and r["commit_id"] == head
+        for r in gh_list(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
+    ):
+        raise Stop("Codex reviewed it, so its findings are the fix loop's job.")
+
+    since = parse_time(
+        gh_json("api", f"repos/{repo}/commits/{head}")["commit"]["committer"]["date"]
+    )
+    comments = gh_list(f"repos/{repo}/issues/{number}/comments?per_page=100")
+    owner = repo.split("/")[0]
+    limits = sorted(
+        parse_time(c["created_at"])
+        for c in comments
+        if c["user"]["login"] == CODEX_BOT
+        and CODEX_LIMIT_RE.search(c.get("body") or "")
+        and parse_time(c["created_at"]) >= since
+    )
+    if not limits:
+        raise Stop("Codex has not stopped at its usage limit on this commit.")
+    if any(
+        c["user"]["login"] == owner
+        and CODEX_REQUEST_RE.match(c.get("body") or "")
+        and parse_time(c["created_at"]) > limits[-1]
+        for c in comments
+    ):
+        raise Stop("A review was requested after the last limit message.")
+
+    if len(limits) > RETRY_GIVE_UP:
+        marker = GAVE_UP_MARKER.format(head[:10])
+        if not has_marker(repo, number, marker):
+            bot_gh(
+                "api", "--method", "POST", f"repos/{repo}/issues/{number}/labels",
+                "-f", "labels[]=needs-human",
+            )
+            bot_gh(
+                "api", "--method", "POST", f"repos/{repo}/issues/{number}/comments",
+                "-f",
+                f"body={marker}\nCodex stopped at its usage limit {len(limits)} times"
+                " on this commit, so the automatic retries stop. Ask for a review"
+                " again by hand once Codex has usage, then remove needs-human.",
+            )
+        raise Stop(f"Gave up after {len(limits)} limit messages.")
+    wait = min(RETRY_FIRST_WAIT * 2 ** (len(limits) - 1), RETRY_LAST_WAIT)
+    due = limits[-1].timestamp() + wait
+    if current_time().timestamp() < due:
+        raise Stop(f"Waiting {wait // 60} minutes after the last limit message.")
+    checks_passed(repo, head)
+
+    # AGENT_PAT: a review request must come from the owner's account.
+    run(
+        ["gh", "api", "--method", "POST", f"repos/{repo}/issues/{number}/comments"]
+        + ["-f", "body=@codex review"]
+    )
+    notice(
+        f"#{number}: asked Codex to review {head[:10]} again"
+        f" ({len(limits)} limit messages)."
+    )
+
+
+def cmd_retry_review():
+    """Ask Codex again on each of Claude's pull requests that Codex could not review."""
+    repo = env("REPO")
+    pulls = [
+        p
+        for p in gh_list(f"repos/{repo}/pulls?state=open&per_page=100")
+        if is_claude_pull(p, repo)
+    ]
+    if not pulls:
+        notice("No pull request from Claude is open. Nothing to retry.")
+        return
+    for pull in sorted(pulls, key=lambda p: p["number"]):
+        try:
+            retry_review(repo, pull["number"])
+        except Stop as stop:
+            print(f"#{pull['number']}: no retry. {stop}")
 
 
 # limit and report: a Claude run that failed
@@ -1357,6 +1470,7 @@ COMMANDS = {
     "push-fix": cmd_push_fix,
     "queue": cmd_queue,
     "merge": cmd_merge,
+    "retry-review": cmd_retry_review,
     "limit": cmd_limit,
     "report": cmd_report,
 }

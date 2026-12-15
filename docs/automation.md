@@ -86,6 +86,17 @@ Other rules of the loop:
 - It merges with `AGENT_PAT`, from the `agents` environment, because a merge with the workflow's own token would not start CI on main or the queue. `AGENT_PAT` is the owner's token, and main's branch rule does not bind the owner, so these checks are what stand between a pull request and main. The job reads nothing from the event, never checks out or runs pull request code, and checks every open pull request from Claude against the GitHub API. Runs go one at a time.
 - With `AUTO_QUEUE`, `AUTO_FIX` and `AUTO_MERGE` all `true`, the loop works through the issues with no one in it: start, implement, review, fix, merge, next issue. With `AUTO_MERGE` set to `false`, each finished pull request waits for the owner, and nothing new starts until it is merged or closed.
 
+## The Codex usage limit
+
+When Codex has no usage left, it answers "@codex review" with "You have reached your Codex usage limits for code reviews" and reviews nothing. `merge.yml` then correctly merges nothing, and no later event wakes the pull request up. `retry-review.yml` does.
+
+- It runs every 30 minutes and by hand with `gh workflow run retry-review.yml`. It runs only when the repository variable `AUTO_FIX` or `AUTO_MERGE` is `true`.
+- It looks at Claude's pull requests, with the same rules as `merge.yml`: open, not a draft, from this repository, on a `claude/` branch, opened by the owner's account, and not labeled `needs-human` or `hold`, on the pull request or its issue.
+- It asks again only when all of these hold: Codex has not passed the head commit and has no review on it; a comment by `chatgpt-codex-connector[bot]` with the limit message is newer than the head commit; no "@codex review" from the owner is newer than that message; the wait has passed; and every check on the head commit passed. The same text from anyone else does not count.
+- Codex gives no reset time, so the wait is 30 minutes after the first limit message on a commit and doubles with each later one, up to 6 hours.
+- After more than 12 limit messages on one commit it stops: the workflow's own token adds `needs-human` and a comment, once, so GitHub notifies the owner. Ask for a review by hand when Codex has usage again, then remove the label.
+- The request is posted with `AGENT_PAT`, from the `agents` environment, like every request for a review. The job reads nothing from the event and never checks out or runs pull request code. When Codex answers clean, its comment starts `merge.yml`; when it has findings, `review-detect.yml` starts the fix loop. Neither needs the owner.
+
 ## Why the secrets live in an environment
 
 Repository secrets are handed to every workflow run, including runs for pull request branches. A pull request can change a workflow file, and for a branch in this repository that changed workflow runs with the repository's secrets. So any branch Claude pushes could, in principle, read `CLAUDE_CODE_OAUTH_TOKEN` and `AGENT_PAT`.
@@ -103,11 +114,13 @@ The jobs are split by what they may do. The jobs that run Claude hold the Claude
 | `.github/workflows/claude-fix.yml` | Checks the review, counts the round, has Claude fix the findings, pushes the fix and asks Codex to review again |
 | `.github/workflows/queue.yml` | Starts the next ready issue when nothing else is in progress and CI on main passed; pauses after each phase |
 | `.github/workflows/merge.yml` | Merges Claude's pull requests that Codex and every check passed, unless a label or a dependency change holds them |
+| `.github/workflows/retry-review.yml` | Asks Codex to review again when it stopped at its usage limit, with a growing wait |
 | `.github/workflows/ci.yml` | Runs ruff and pytest |
-| `.github/scripts/agentloop.py` | The steps of the loop: detect, plan-fix, finish, publish-pr, push-fix, queue and merge |
+| `.github/scripts/agentloop.py` | The steps of the loop: detect, plan-fix, finish, publish-pr, push-fix, queue, merge and retry-review |
 | `tests/test_agentloop.py` | Tests the loop's decisions against a fake `gh`: findings or none, round counting, findings and reviews past the first page of 100, a moved head, forged pointers, which pull requests are skipped, and the protected paths. Also the queue: its order, dependencies, skipped labels, unreadable "Depends on" lines, an open `claude/` pull request, issues past the first page, waiting for CI on main, a failed CI on main reported once, the pause after a phase, a pause that fails closed (`manual` on the next phase, one comment, a failed run), and which token each call uses |
 | `tests/test_agentloop_publish.py` | Runs `finish`, `publish-pr` and `push-fix` in temporary git repositories, with a bare repository standing in for GitHub: the patch round trip, dropped leftover files and how they are listed, refused protected paths (edit, add, delete, rename), an existing branch, and a moved head or branch before a push |
 | `tests/test_agentloop_merge.py` | Tests the merge decisions against a fake `gh`: Codex's clean comment on the head commit only, and only from Codex; inline findings; every check finished and passed, with re-runs; `needs-human` and `hold` on the pull request or its issue; drafts, forks and other pull requests left alone; a dependency change handed to the owner; a refused merge |
+| `tests/test_agentloop_retry.py` | Tests the retry after Codex's usage limit against a fake `gh`: the wait and its doubling, a request already made, a limit message from anyone but Codex or on an older commit, a pass or a review on the head, failing checks, held pull requests, and giving up with `needs-human` once |
 | `tests/test_agentloop_limit.py` | Tests a failed Claude run: the usage limit found in the run log only from its error path, the reset time, other failures left to `needs-human`, a missing log; the report on the issue or pull request, with no label change at the limit; and the report jobs' checkout, permissions and env-only note |
 | `tests/conftest.py` | The fake `gh` (pages of 100 items) and fake `uv` the tests above use |
 | `.github/ISSUE_TEMPLATE/task.md` | The Task issue template |
