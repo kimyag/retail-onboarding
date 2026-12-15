@@ -40,7 +40,7 @@ Write your plan as `plan.yaml` in the run folder (`apply_plan` copies it to `cle
 
 Keep a list of findings as you go (see "findings.json"). Each check result gives its count, up to 20 sample rows and its SQL: keep all three.
 
-1. **Inventory.** Call `list_tables`, then `profile_table` for every table. Every raw file is in the list, including files no standard table uses (an oil price, a transactions file). Note each file and what it holds. Check every file, not only the sales file: run `profile_table` and `date_coverage` on each date column, and look for a column whose format changes partway.
+1. **Inventory.** Call `list_tables`, then `profile_table` for every table. Every raw file is in the list, including files no standard table uses (a price file, a traffic file). Note each file and what it holds. Profile every file, not only the sales file: for each column its type, nulls, distinct count and range; for each date column its formats (one format in all rows?), `date_coverage` and any gap; for each key column whether the codes are consistent across files.
 2. **Map.** Search past mappings when `search_mappings` is available (it may not be yet). Then propose a mapping from the client's columns to the standard model in `reference/data-model.md`. Give every mapped column its type, a date its `format`, and a unit conversion its `multiply`. Where a column is unclear, add a client question, don't guess.
 3. **Check.** Run the fact and retail checks in the order and with the thresholds of `reference/retail-checks.md`. Run them on the raw tables, before the fixes, and also on the files no table uses. Record a finding for every check with a count above 0, and also for every problem you see in the profiles.
 4. **Judge.** Rank the findings by their effect on forecasting. Split them into "fix by rule" (a clear rule fixes it and a plan fix type exists) and "needs a client answer" (flag it, add a client question). Set each finding's severity: `high`, `medium` or `low`.
@@ -54,7 +54,7 @@ Keep a list of findings as you go (see "findings.json"). Each check result gives
 Put each of these in the gap report and in `findings.json` with the action `flagged` or `client question`, with the store, the dates and the evidence:
 
 - every store and item `apply_plan` added because its table lacked it (`is_added` true in `store.parquet` and `product.parquet`, and the counts in `validate_clean`). The client must send the missing records;
-- every problem in a file no table uses, such as a date column whose format changes partway. Such a file is copied to `extras/` unchanged, so only the report can show the problem;
+- every problem in a file no table uses, such as nulls in a key column or mixed formats. Such a file is copied to `extras/` unchanged, so only the report can show the problem;
 - every gap in a store's dates that `find_store_gaps` shows and no rule explains;
 - any other finding with no plan fix type.
 

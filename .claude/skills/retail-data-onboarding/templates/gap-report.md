@@ -12,10 +12,10 @@ Every finding of findings.json, most serious first. Rows is the count of rows af
 
 | Id | Severity | Check | File | Rows | Action |
 | --- | --- | --- | --- | --- | --- |
-| FND-1 | high | check_duplicates | sales.csv | 120 | fixed (fix dedupe-store-7) |
-| FND-2 | high | check_join_coverage | items.csv | 340 | client question (3 items added, is_added) |
-| FND-3 | medium | run_sql | transactions.csv | 122 | flagged (file copied to extras/) |
-| FND-4 | medium | find_store_gaps | sales.csv | 14 | client question |
+| FND-1 | medium | find_negative_sales | sales.csv | 85 | fixed (fix split-returns) |
+| FND-2 | high | check_join_coverage | stores.csv | 260 | client question (store 17 added, is_added) |
+| FND-3 | medium | run_sql | prices.csv | 38 | flagged (file copied to extras/) |
+| FND-4 | medium | find_store_gaps | sales.csv | 9 | client question |
 
 Below the table, for each finding: the store, the items and the dates it covers, the count, a few sample rows and the SQL that found it, as in findings.json.
 
@@ -27,4 +27,4 @@ What cleaning could not fix: added stores and items, problems in files no table 
 
 The same questions as client_questions.md, numbered. Each names the finding it comes from.
 
-1. FND-4: Store 44 has no sales from 2020-07-27 to 2020-08-09. Was it closed, or is data missing?
+1. FND-4: Store 8 has no sales from 2019-12-10 to 2019-12-18. Was it closed, or is data missing?

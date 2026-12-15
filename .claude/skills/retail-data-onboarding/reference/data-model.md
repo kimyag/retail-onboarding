@@ -58,5 +58,5 @@ Key: `date`. One row per date from the first to the last date in sales_daily.
 
 - `sales_daily.sku_id` must exist in `product.sku_id`, `sales_daily.store_id` in `store.store_id` and `sales_daily.date` in `calendar.date`. `validate_clean` checks all three.
 - A key missing from its parent file is added with empty values and `is_added` true. That is a finding for the client, never a fix.
-- Files that fit no table (for example an oil price or a transactions file) are copied unchanged to `extras/`. They are still inventoried and checked.
+- Files that fit no table (for example a price file or a traffic file) are copied unchanged to `extras/`. They are still inventoried and checked.
 - Different clients name things differently (`store_nbr`, `Store`, `shop_id`). Map by meaning and by sample values, not by name alone.

@@ -85,21 +85,36 @@ def test_findings_examples_cover_each_kind():
     fixed = next(e for e in entries if e["action"] == "fixed")
     assert fixed["fix_id"]
     added = next(e for e in entries if e["check"] == "check_join_coverage")
-    assert added["item"]
-    other_file = next(e for e in entries if e["file"] == "transactions.csv")
+    assert added["store"] or added["item"]
+    other_file = next(e for e in entries if e["action"] == "flagged")
     gap = next(e for e in entries if e["check"] == "find_store_gaps")
     for entry in (fixed, added, other_file, gap):
         assert {"severity", "check", "file", "evidence"} <= set(entry)
         assert {"count", "sample_rows", "sql"} <= set(entry["evidence"])
         assert "rows" in entry or "filter" in entry
     for entry in (fixed, other_file, gap):
-        assert entry["store"]
         assert entry["date_from"] and entry["date_to"]
+    assert gap["store"]
+
+
+def test_scale_factor_is_the_reciprocal():
+    text = (SKILL / "reference/retail-checks.md").read_text(encoding="utf-8")
+    assert "1 divided by the confirmed multiplier" in text
+    assert "0.001 for x1000" in text
+    assert "flag it and ask the client" in text
+
+
+def test_skill_names_no_dataset_files():
+    for path in SKILL.rglob("*"):
+        if path.is_file():
+            text = path.read_text(encoding="utf-8").lower()
+            for word in ("favorita", "oil", "transactions", "train.csv"):
+                assert not re.search(rf"\b{word}\b", text), (path.name, word)
 
 
 def test_readme_has_run_section():
     text = README.read_text(encoding="utf-8")
-    assert "## Run an onboarding job" in text
-    assert "RAW_DATA_DIR" in text
-    # .mcp.json sets its own RAW_DATA_DIR, so the README must say to change it.
-    assert ".mcp.json" in text.split("## Run an onboarding job")[1]
+    section = text.split("## Run an onboarding job")[1]
+    assert "export RAW_DATA_DIR" in section
+    mcp = (README.parent / ".mcp.json").read_text(encoding="utf-8")
+    assert "${RAW_DATA_DIR:-" in mcp

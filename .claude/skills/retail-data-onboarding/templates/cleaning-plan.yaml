@@ -49,7 +49,7 @@ fixes:
   - id: <fix-id-2>
     type: scale_value
     column: units_sold
-    factor: 0.01
+    factor: 0.01                # 1 / the confirmed multiplier (0.01 for x100, 0.001 for x1000)
     where: "store_id = '<store>' AND date = DATE '<yyyy-mm-dd>'"
     check: find_spikes
     reason: <why>
