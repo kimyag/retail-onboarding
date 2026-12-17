@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 SPEC = importlib.util.spec_from_file_location(
     "plant_faults", Path(__file__).resolve().parents[1] / "scripts" / "plant_faults.py"
@@ -16,7 +17,7 @@ SPEC.loader.exec_module(plant_faults)
 
 START = datetime.date(2016, 1, 1)
 DAYS = 60
-STORES = ["1", "2", "3", "4", "5", "6"]
+STORES = [str(i) for i in range(1, 13)]
 ITEMS = [str(100 + i) for i in range(20)]
 
 
@@ -192,3 +193,141 @@ def test_refuses_key_inside_input(sample, tmp_path):
         )
     assert (sample / "train.csv").read_bytes() == before
     assert not (tmp_path / "out").exists()
+
+
+def run_config(sample, tmp_path, name, config, seed=42):
+    path = tmp_path / f"{name}.yaml"
+    path.write_text(yaml.safe_dump(config))
+    out, key = tmp_path / name, tmp_path / f"{name}.json"
+    plant_faults.main(
+        ["--input", str(sample), "--out", str(out), "--key", str(key),
+         "--seed", str(seed), "--config", str(path)]
+    )  # fmt: skip
+    return out, json.loads(key.read_text()), path
+
+
+def heldout_config(default_key):
+    """A config that shares no store, date range or multiplier with the default."""
+    used = {f["store"] for f in default_key["faults"] if f["store"]}
+    used |= {f["new_store"] for f in default_key["faults"] if "new_store" in f}
+    free = [s for s in STORES if s not in used]
+    taken = {f["date_from"] for f in default_key["faults"]}
+    days = [(START + datetime.timedelta(days=d)).isoformat() for d in range(5, 40)]
+    fresh = [d for d in days if d not in taken][:4]
+    return {
+        "types": [
+            "duplicate_day",
+            "quantity_spike",
+            "date_gap",
+            "copied_store",
+            "future_dated",
+        ],  # fmt: skip
+        "multiplier": 1000,
+        "stores": {
+            "duplicate_day": free[0],
+            "quantity_spike": free[1],
+            "date_gap": free[2],
+            "copied_store": free[3],
+            "future_dated": free[4],
+        },  # fmt: skip
+        "dates": dict(
+            zip(
+                ["duplicate_day", "quantity_spike", "date_gap", "future_dated"],
+                fresh,
+            )
+        ),
+        "source_store": free[5],
+    }
+
+
+def test_config_plants_the_named_faults(sample, tmp_path):
+    _, default = run(sample, tmp_path, "a")
+    config = heldout_config(default)
+    out, key, _ = run_config(sample, tmp_path, "h", config)
+    faults = by_type(key)
+    assert set(faults) == {
+        "duplicate_day", "quantity_x1000", "date_gap", "copied_store", "future_dated"
+    }  # fmt: skip
+    assert faults["quantity_x1000"]["multiplier"] == 1000
+    assert faults["quantity_x1000"]["store"] == config["stores"]["quantity_spike"]
+    assert faults["quantity_x1000"]["date_from"] == config["dates"]["quantity_spike"]
+
+    x = faults["quantity_x1000"]
+    big = [
+        r for r in rows(out / "train.csv")
+        if r["store_nbr"] == x["store"] and r["date"] == x["date_from"]
+    ]  # fmt: skip
+    assert len(big) == x["affected_rows"] > 0
+    assert {r["unit_sales"] for r in big} == {"3000"}
+
+    c = faults["copied_store"]
+    copied = [r for r in rows(out / "train.csv") if r["store_nbr"] == c["store"]]
+    src = [r for r in rows(sample / "train.csv") if r["store_nbr"] == c["source_store"]]
+    assert len(copied) == c["affected_rows"] == len(src)
+    assert {(r["date"], r["item_nbr"], r["unit_sales"]) for r in copied} == {
+        (r["date"], r["item_nbr"], r["unit_sales"]) for r in src
+    }
+
+    f = faults["future_dated"]
+    assert f["date_from"] > max(r["date"] for r in rows(sample / "train.csv"))
+    late = [r for r in rows(out / "train.csv") if r["date"] == f["date_from"]]
+    assert [(r["store_nbr"], [r["item_nbr"]]) for r in late] == [
+        (f["store"], f["item"])
+    ]
+
+
+def test_same_config_same_output_and_key(sample, tmp_path):
+    _, default = run(sample, tmp_path, "a")
+    config = heldout_config(default)
+    a, key_a, _ = run_config(sample, tmp_path, "h1", config)
+    b, key_b, _ = run_config(sample, tmp_path, "h2", config)
+    assert key_a == key_b
+    assert (tmp_path / "h1.json").read_bytes() == (tmp_path / "h2.json").read_bytes()
+    for name in ("train.csv", "items.csv", "transactions.csv"):
+        assert (a / name).read_bytes() == (b / name).read_bytes()
+
+
+def test_heldout_shares_nothing_with_default(sample, tmp_path):
+    _, default = run(sample, tmp_path, "a")
+    config = heldout_config(default)
+    _, held, _ = run_config(sample, tmp_path, "h", config)
+
+    def stores(key):
+        out = set()
+        for f in key["faults"]:
+            out |= {f.get(k) for k in ("store", "new_store", "source_store")}
+        return out - {None}
+
+    assert not stores(default) & stores(held)
+    spans = [
+        (f["date_from"], f["date_to"]) for f in default["faults"] if f["date_from"]
+    ]
+    held_spans = {(f["date_from"], f["date_to"]) for f in held["faults"]}
+    assert not held_spans & set(spans)
+    mult = {f.get("multiplier") for f in default["faults"]} - {None}
+    assert mult == {100}
+    assert {f["multiplier"] for f in held["faults"] if "multiplier" in f} == {1000}
+
+
+def test_bad_config_is_refused(sample, tmp_path):
+    for config in ({"types": ["nope"]}, {"multiplier": 1}, {"colour": "red"}):
+        with pytest.raises(SystemExit):
+            run_config(sample, tmp_path, "bad", config)
+
+
+def test_key_inside_the_repository_is_refused(sample, tmp_path):
+    inside = plant_faults.REPO / "data" / "planted" / "answer_key.json"
+    with pytest.raises(SystemExit):
+        plant_faults.main(
+            ["--input", str(sample), "--out", str(tmp_path / "o"), "--key", str(inside)]
+        )
+    assert not inside.exists()
+    assert not (tmp_path / "o").exists()
+
+
+def test_default_key_is_next_to_the_repository():
+    key = plant_faults.DEFAULT_KEY
+    assert (
+        key == plant_faults.REPO.parent / "retail-onboarding-keys" / "answer_key.json"
+    )
+    assert not key.resolve().is_relative_to(plant_faults.REPO)
