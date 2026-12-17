@@ -57,7 +57,7 @@ def run(sample, out):
 
 def test_writes_the_expected_key(sample, tmp_path):
     problems = run(sample, tmp_path / "key.yaml")
-    assert [p["id"] for p in problems] == [f"R{i}" for i in range(1, 11)]
+    assert [p["id"] for p in problems] == [f"R{i}" for i in range(1, 12)]
     by_type = {}
     for p in problems:
         by_type.setdefault(p["type"], []).append(p)
@@ -89,7 +89,7 @@ def test_writes_the_expected_key(sample, tmp_path):
 def test_context_only_entry_names_no_check(sample, tmp_path):
     problems = run(sample, tmp_path / "key.yaml")
     context = [p for p in problems if p.get("context_only")]
-    assert [p["type"] for p in context] == ["earthquake"]
+    assert [p["type"] for p in context] == ["omitted_zero_sales", "earthquake"]
     assert "check" not in context[0]
     for p in problems:
         if not p.get("context_only"):

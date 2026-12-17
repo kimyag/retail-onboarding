@@ -44,6 +44,18 @@ STORE_OPENINGS = [("22", "2015-10-09")]
 # entry here because a check missed it.
 CONTEXT_ONLY = [
     {
+        "type": "omitted_zero_sales",
+        "file": FILE,
+        "store": None,
+        "item": None,
+        "date_from": None,
+        "date_to": None,
+        "note": (
+            "Rows with zero sales are left out; a missing store-item-day could be "
+            "zero sales or lost data, and the data does not show stock"
+        ),
+    },
+    {
         "type": "earthquake",
         "file": FILE,
         "store": None,
