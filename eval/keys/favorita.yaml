@@ -1,0 +1,27 @@
+# Hand-made mapping key for Favorita, from the column descriptions of the Kaggle
+# competition "Favorita Grocery Sales Forecasting". Format: for each standard
+# table and column, the raw file and column it comes from. `column` or `file` may
+# be a list when more than one answer is right.
+dataset: favorita
+mappings:
+  sales_daily:
+    date: {file: train.csv, column: date}
+    store_id: {file: train.csv, column: store_nbr}
+    sku_id: {file: train.csv, column: item_nbr}
+    units_sold: {file: train.csv, column: unit_sales}
+    on_promo: {file: train.csv, column: onpromotion}
+  product:
+    sku_id: {file: items.csv, column: item_nbr}
+    category: {file: items.csv, column: family}
+    subcategory: {file: items.csv, column: class}
+    perishable: {file: items.csv, column: perishable}
+  store:
+    store_id: {file: stores.csv, column: store_nbr}
+    city: {file: stores.csv, column: city}
+    region: {file: stores.csv, column: state}
+    store_type: {file: stores.csv, column: type}
+    cluster: {file: stores.csv, column: cluster}
+  calendar:
+    date: {file: holidays_events.csv, column: date}
+    holiday_name: {file: holidays_events.csv, column: description}
+    event_name: {file: holidays_events.csv, column: type}

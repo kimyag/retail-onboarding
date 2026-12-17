@@ -86,7 +86,11 @@ Each run writes its results to `runs/<dataset>/<time of run>/`:
 
 ## Evaluation
 
-The project is scored against two answer keys: the planted faults in the Favorita copy, and a hand-made mapping key for Favorita and M5. Each check tool also has unit tests on small hand-made tables.
+The project is scored against three keys: the planted faults in the Favorita copy, the real problems already in the data (eval/keys/favorita_real.yaml), and a hand-made mapping key for Favorita and M5 (eval/keys/favorita.yaml and m5.yaml). Each check tool also has unit tests on small hand-made tables.
+
+`eval/run_eval.py --run <run folder>` scores a run and writes eval.json into it. A planted fault counts as found when an entry in findings.json points at the same file and overlaps its rows (store, item, date range). Each fault is `fixed` (a matching finding whose action is `fixed`, with its fix in cleaning_log.csv), `flagged` (a match that the cleaning does not fix, such as an added item, a problem in a file no table uses or a store's gap) or `missed`; fault recall counts fixed and flagged. The report lists planted faults found and missed, real problems found and missed (entries marked `context_only` are listed but never count as missed), and the findings that match neither, which a person reviews.
+
+The planted answer key is in `../retail-onboarding-keys/answer_key.json`, a folder next to the repository, so no folder the skill reads holds it. `scripts/plant_faults.py` writes it, `eval/run_eval.py` is the only code that reads it, and both refuse a key path inside the repository. A second, held-out set is planted with `plant_faults.py --config`: other stores and dates, a x1000 quantity spike and fault types the skill never mentions (a store copied from another store, a future-dated row). Its config and key are in the same outside folder. `run_eval.py --heldout-run` scores a run on both sets and shows them side by side; a large drop on the held-out set means the skill learned the current set.
 
 | Metric | How it is measured |
 | --- | --- |
@@ -224,11 +228,12 @@ retail-onboarding/
       ci.yml                 # ruff and pytest
   data/
     raw/favorita_sample/  raw/m5_sample/
-    planted/favorita_planted/  planted/answer_key.json
+    planted/favorita_planted/  planted/favorita_heldout/
+  ../retail-onboarding-keys/   # outside the repository: answer_key.json, heldout_key.json, heldout_config.yaml
   scripts/
     make_sample.py  plant_faults.py
   eval/
-    run_eval.py  keys/
+    run_eval.py  keys/       # keys/: favorita.yaml, m5.yaml (mapping), favorita_real.yaml
   tests/
     test_checks.py  test_actions.py  test_agentloop.py  test_agentloop_publish.py
   runs/

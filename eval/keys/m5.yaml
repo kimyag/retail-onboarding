@@ -1,0 +1,21 @@
+# Hand-made mapping key for M5 (Walmart), from the column descriptions of the Kaggle
+# competition "M5 Forecasting - Accuracy". The sales file has one column per day
+# (d_1 to d_1941), and calendar.csv gives each d_ its date. The day columns cannot be
+# mapped one to one, so date and units_sold are not in this key until the plan can
+# reshape a wide file. M5 has no promotion column, so on_promo is not mapped.
+dataset: m5
+mappings:
+  sales_daily:
+    store_id: {file: sales_train_evaluation.csv, column: store_id}
+    sku_id: {file: sales_train_evaluation.csv, column: item_id}
+  product:
+    sku_id: {file: sales_train_evaluation.csv, column: item_id}
+    category: {file: sales_train_evaluation.csv, column: cat_id}
+    subcategory: {file: sales_train_evaluation.csv, column: dept_id}
+  store:
+    store_id: {file: sales_train_evaluation.csv, column: store_id}
+    region: {file: sales_train_evaluation.csv, column: state_id}
+  calendar:
+    date: {file: calendar.csv, column: date}
+    holiday_name: {file: calendar.csv, column: event_name_1}
+    event_name: {file: calendar.csv, column: event_type_1}
