@@ -210,3 +210,13 @@ def test_no_open_pull_request(fakes):
     assert code == 0, text
     assert posts(calls) == []
     assert "Nothing to retry" in text
+
+
+def test_runs_without_a_test_clock(fakes):
+    tokens = {"GH_TOKEN": "agent-pat", "BOT_TOKEN": BOT_TOKEN}
+    comments = [limit("2026-12-15T21:25:00Z")]
+
+    code, _, calls, text = fakes.run("retry-review", tokens, data(comments))
+
+    assert code == 0, text
+    assert len(requests(calls)) == 1

@@ -1187,7 +1187,8 @@ def parse_time(text):
 
 def current_time():
     """NOW (an ISO time) is for tests."""
-    return parse_time(env("NOW")) if env("NOW") else datetime.now(timezone.utc)
+    now = env("NOW", "")
+    return parse_time(now) if now else datetime.now(timezone.utc)
 
 
 def retry_review(repo, number):
