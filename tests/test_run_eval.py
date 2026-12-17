@@ -169,6 +169,29 @@ def test_context_only_entry_without_finding_does_not_lower_the_score(tmp_path, k
     assert (real["missed"], real["total"], real["recall"]) == (0, 0, None)
 
 
+def test_standard_table_finding_resolves_to_its_source_file(tmp_path, keys):
+    plan = {"sources": {"sales": "train.csv"},
+            "tables": {"sales_daily": {"source": "sales", "columns": {}}}}  # fmt: skip
+    found = finding("FND-9", "sales_daily", store="5", date_from="2016-01-12",
+                    date_to="2016-01-20")  # fmt: skip
+    run = make_run(tmp_path, "run", [found], plan=plan)
+    assert statuses(score(run, keys))["F6"] == "flagged"
+    run = make_run(tmp_path, "run2", [found])
+    assert statuses(score(run, keys))["F6"] == "missed"
+
+
+def test_unlocalized_context_entry_does_not_absorb_findings(tmp_path, keys):
+    whole_file = {"id": "R4", "type": "omitted_zero_sales", "file": "train.csv",
+                  "store": None, "item": None, "date_from": None, "date_to": None,
+                  "context_only": True}  # fmt: skip
+    (keys / "real.yaml").write_text(yaml.safe_dump({"problems": [whole_file]}))
+    other = finding("FND-8", "train.csv", store="77", date_from="2015-05-05",
+                    date_to="2015-05-05")  # fmt: skip
+    result = score(make_run(tmp_path, "run", [other]), keys)
+    assert result["real"]["context"][0]["findings"] == []
+    assert [f["id"] for f in result["review"]] == ["FND-8"]
+
+
 def test_both_sets_side_by_side(tmp_path, keys, capsys):
     run = make_run(tmp_path, "run", FIND_ALL)
     held = make_run(

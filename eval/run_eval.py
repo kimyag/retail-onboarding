@@ -55,9 +55,39 @@ def date_range(entry):
     return (str(first), str(last)) if first else None
 
 
-def matches(finding, entry):
-    """Whether a finding points at the same file and rows as a key entry."""
-    if file_name(finding.get("file")) != file_name(entry.get("file")):
+def read_table_files(run):
+    """Standard table name -> raw file name, from the run's cleaning plan (if any)."""
+    path = run / "cleaning_plan.yaml"
+    if not path.is_file():
+        return {}
+    plan = yaml.safe_load(path.read_text()) or {}
+    sources = plan.get("sources") or {}
+    out = {}
+    for table, spec in (plan.get("tables") or {}).items():
+        source = (spec or {}).get("source")
+        if source:
+            out[file_name(table)] = file_name(sources.get(source, source))
+    return out
+
+
+def localized(entry):
+    """Whether a key entry names a store, item or date, not just a file."""
+    return bool(
+        listed(entry.get("store"))
+        or listed(entry.get("new_store"))
+        or listed(entry.get("item"))
+        or date_range(entry)
+    )
+
+
+def matches(finding, entry, table_files=None):
+    """Whether a finding points at the same file and rows as a key entry.
+
+    A finding may name a standard table; table_files turns it into its raw file.
+    """
+    name = file_name(finding.get("file"))
+    name = (table_files or {}).get(name, name)
+    if name != file_name(entry.get("file")):
         return False
     wanted = listed(entry.get("store")) | listed(entry.get("new_store"))
     if wanted and not wanted & listed(finding.get("store")):
@@ -96,11 +126,11 @@ def is_fixed(finding, fix_ids):
     return finding.get("action") == "fixed" and finding.get("fix_id") in fix_ids
 
 
-def score_faults(faults, findings, fix_ids, matched=None):
+def score_faults(faults, findings, fix_ids, matched=None, table_files=None):
     """Status of each planted fault: fixed, flagged or missed, and the recall."""
     results = []
     for fault in faults:
-        hits = [f for f in findings if matches(f, fault)]
+        hits = [f for f in findings if matches(f, fault, table_files)]
         if matched is not None:
             matched.update(id(f) for f in hits)
         if any(is_fixed(f, fix_ids) for f in hits):
@@ -135,11 +165,14 @@ def summary(results):
 STATUSES = ("fixed", "flagged", "missed")
 
 
-def score_real(problems, findings, matched):
+def score_real(problems, findings, matched, table_files=None):
     """Real problems found and missed; context-only entries are listed, not scored."""
     scored, context = [], []
     for problem in problems:
-        hits = [f for f in findings if matches(f, problem)]
+        if problem.get("context_only") and not localized(problem):
+            hits = []  # a whole-file context note must not absorb every finding
+        else:
+            hits = [f for f in findings if matches(f, problem, table_files)]
         matched.update(id(f) for f in hits)
         row = {
             "id": problem.get("id"),
@@ -223,8 +256,9 @@ def evaluate(args):
     findings = read_findings(args.run)
     fix_ids = read_fix_ids(args.run)
     matched = set()
+    table_files = read_table_files(args.run)
     planted = score_faults(
-        load_key(args.key, "--key")["faults"], findings, fix_ids, matched
+        load_key(args.key, "--key")["faults"], findings, fix_ids, matched, table_files
     )
     result = {"run": str(args.run), "planted": planted}
 
@@ -234,11 +268,14 @@ def evaluate(args):
             heldout_key["faults"],
             read_findings(args.heldout_run),
             read_fix_ids(args.heldout_run),
+            table_files=read_table_files(args.heldout_run),
         )
 
     if args.real_key.is_file():
         real_key = load_key(args.real_key, "--real-key")
-        result["real"] = score_real(real_key["problems"], findings, matched)
+        result["real"] = score_real(
+            real_key["problems"], findings, matched, table_files
+        )
     elif args.real_key != DEFAULT_REAL_KEY:
         sys.exit(f"error: --real-key not found: {args.real_key}")
 
